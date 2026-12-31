@@ -37,6 +37,7 @@ from .envelope import (
     apply_tokens_to_envelopes,
     decode_envelope,
     encode_envelope,
+    params_acceptable,
     record_creation_epoch,
 )
 from .keystore import Keystore, KeystoreError, KeystoreSnapshot
@@ -291,6 +292,8 @@ def create_app(
             )
     if hmac.compare_digest(api_token, admin_token):
         raise ValueError("api token and admin token must be different")
+    if not params_acceptable(argon_params):
+        raise ValueError("argon_params are outside the accepted range")
     limiter = _ArgonLimiter(max_concurrent_argon)
 
     def require_api(request: Request) -> None:
@@ -328,9 +331,11 @@ def create_app(
         data = await _read_json_object(request, _BODY_LIMIT)
         uid = _field_bytes(data, "user", _MAX_USER_BYTES)
         password = _field_bytes(data, "password", _MAX_PASSWORD_BYTES)
-        snap = keystore.snapshot()
         salt = os.urandom(SALT_LEN)
         x = await _argon(password, salt, argon_params, limiter)
+        # Snapshot after hashing, so a rotate/retire during Argon2 cannot
+        # make us mint a record at an already-retired epoch.
+        snap = keystore.snapshot()
         record = await asyncio.to_thread(_protect, snap.key, uid, x)
         envelope = encode_envelope(snap.epoch, argon_params, salt, record)
         return JSONResponse({"record": envelope})
@@ -390,6 +395,9 @@ def create_app(
             return JSONResponse({"ok": True})
         # Refresh: move the record to the current epoch, and to the
         # configured Argon2 parameters (with a fresh salt) if they differ.
+        # Mint the refreshed record from the latest snapshot (not the one
+        # taken before Argon2), so a concurrent rotate/retire is respected.
+        snapshot = keystore.snapshot().key
         try:
             if env.params != argon_params:
                 try:

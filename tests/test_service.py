@@ -1130,3 +1130,56 @@ def test_state_lock_refuses_second_holder(tmp_path, monkeypatch):
         pass
     assert cli_main(["rotate", "--state", str(state)]) == 0
     assert Keystore.load(state, master).epoch == 1
+
+
+# -- Argon2 parameter floor and creation-vs-envelope epoch (checker Shrike) --
+
+
+@pytest.mark.parametrize("m,p", [(8, 8), (15, 2), (31, 4), (63, 8)])
+def test_envelope_params_below_argon2_lane_minimum_fail_closed(svc, m, p):
+    # Argon2 needs >= 8 KiB per lane; such an envelope must give ok:false, not 500.
+    text = _to_env_string(_raw_envelope(m=m, t=1, p=p))
+    with pytest.raises(ValueError):
+        decode_envelope(text)
+    r = verify(svc.client, "alice", "pw", text)
+    assert r.status_code == 200 and r.json() == {"ok": False}
+
+
+def test_create_app_rejects_unusable_argon_params(tmp_path):
+    from rpv.hashing import Argon2Params
+
+    with pytest.raises(ValueError):
+        make_service(tmp_path, params=Argon2Params(time_cost=1, memory_kib=8, parallelism=8))
+
+
+def test_retire_floor_uses_creation_epoch_not_envelope_epoch(svc):
+    old = register(svc.client, "alice", "alice-password")  # created at epoch 0
+    rotate(svc.client)  # epoch 1
+    r = svc.client.post("/v1/apply", json={"records": [old]}, headers=API_HEADERS)
+    applied = r.json()["records"][0]  # envelope epoch 1, creation epoch still 0
+    assert decode_envelope(applied).epoch == 1
+    assert retire(svc.client, 1).status_code == 200
+    assert verify(svc.client, "alice", "alice-password", applied).json() == {"ok": False}
+    assert rekey(svc.client, [applied]) == {"records": [applied], "failed": [0]}
+
+
+def test_register_snapshot_taken_after_hashing(svc, monkeypatch):
+    # A retire that lands while Argon2 runs must not yield an already-retired record.
+    import rpv.service.app as app_mod
+
+    real = app_mod.argon2id_hash
+    state = {"done": False}
+
+    def slow_hash(*a, **k):
+        out = real(*a, **k)
+        if not state["done"]:
+            state["done"] = True
+            svc.ks.rotate()
+            svc.ks.retire(1)
+        return out
+
+    monkeypatch.setattr(app_mod, "argon2id_hash", slow_hash)
+    rec = register(svc.client, "alice", "alice-password")
+    monkeypatch.setattr(app_mod, "argon2id_hash", real)
+    assert decode_envelope(rec).epoch == 1
+    assert verify(svc.client, "alice", "alice-password", rec).json() == {"ok": True}

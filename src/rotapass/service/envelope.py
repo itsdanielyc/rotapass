@@ -87,6 +87,19 @@ def encode_envelope(
     return ENVELOPE_PREFIX + base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
 
 
+def params_acceptable(params: Argon2Params) -> bool:
+    """True if Argon2 accepts ``params`` and they are within the service's
+    cost caps (Argon2 itself requires memory >= 8 KiB per lane)."""
+    m, t, p = params.memory_kib, params.time_cost, params.parallelism
+    return (
+        _MIN_M_KIB <= m <= _MAX_M_KIB
+        and 1 <= t <= _MAX_T
+        and 1 <= p <= _MAX_P
+        and m >= 8 * p
+        and m * t <= _MAX_WORK
+    )
+
+
 def decode_envelope(text: str) -> Envelope:
     """Parse an envelope string strictly; raise ValueError on any flaw."""
     if not isinstance(text, str):
@@ -110,16 +123,12 @@ def decode_envelope(text: str) -> Envelope:
     fmt, epoch, m_kib, t, p, salt = _HEADER.unpack(raw[: _HEADER.size])
     if fmt != _FORMAT:
         raise ValueError("unsupported envelope format byte")
-    if not (
-        _MIN_M_KIB <= m_kib <= _MAX_M_KIB
-        and 1 <= t <= _MAX_T
-        and 1 <= p <= _MAX_P
-        and m_kib * t <= _MAX_WORK
-    ):
+    params = Argon2Params(time_cost=t, memory_kib=m_kib, parallelism=p)
+    if not params_acceptable(params):
         raise ValueError("Argon2 parameters out of accepted range")
     return Envelope(
         epoch=epoch,
-        params=Argon2Params(time_cost=t, memory_kib=m_kib, parallelism=p),
+        params=params,
         salt=bytes(salt),
         record=raw[_HEADER.size :],
     )
