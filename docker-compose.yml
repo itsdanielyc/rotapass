@@ -1,0 +1,38 @@
+# Example deployment for rpv-keyholder. See docs/keyholder.md before
+# using this with real data: back up the state volume AND the master key
+# (separately), and test a restore.
+#
+# Setup:
+#   uv run rpv-keyholder gen-master-key > ./rpv_master_key.txt   # keep out of git!
+#   export RPV_API_TOKEN="...at least 32 random characters..."
+#   export RPV_ADMIN_TOKEN="...a different secret, at least 32 characters..."
+#   docker compose run --rm keyholder rpv-keyholder init --state /data/state.bin
+#   docker compose up --build
+
+services:
+  keyholder:
+    build: .
+    restart: unless-stopped
+    # Loopback only on the host: put a TLS reverse proxy in front if the
+    # service must be reachable from elsewhere.
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      RPV_API_TOKEN: "${RPV_API_TOKEN:?set RPV_API_TOKEN (at least 32 characters)}"
+      RPV_ADMIN_TOKEN: "${RPV_ADMIN_TOKEN:?set RPV_ADMIN_TOKEN (at least 32 characters, different from the API token)}"
+      RPV_MASTER_KEY_FILE: /run/secrets/rpv_master_key
+    secrets:
+      - rpv_master_key
+    volumes:
+      - keyholder-state:/data
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  keyholder-state:
+
+secrets:
+  rpv_master_key:
+    file: ./rpv_master_key.txt

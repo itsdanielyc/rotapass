@@ -1,0 +1,501 @@
+"""HTTP+JSON front end for the key holder service.
+
+All password cryptography happens here: the calling application stores
+one opaque envelope string per user and POSTs a password to register or
+verify.  Passwords, records and keys are never logged.
+
+Authentication is a single bearer token per role: ``RPV_API_TOKEN`` for
+register/verify/apply/rekey/tokens and ``RPV_ADMIN_TOKEN`` for
+rotate/retire.  The
+tokens are distinct shared secrets held by the calling application; the
+service is meant to run on a loopback/private network, behind TLS if it
+is reachable over a network at all.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import functools
+import hashlib
+import hmac
+import json
+import logging
+import os
+import threading
+from typing import Any, Awaitable, Callable
+
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+from starlette.routing import Route
+
+from ..candidates.mrcv import MRCVKey, ModuleRCV
+from ..hashing import OWASP_MIN, Argon2Params, argon2id_hash
+from .envelope import (
+    SALT_LEN,
+    apply_tokens_to_envelopes,
+    decode_envelope,
+    encode_envelope,
+    record_creation_epoch,
+)
+from .keystore import Keystore, KeystoreError, KeystoreSnapshot
+
+__all__ = ["create_app", "ApiError"]
+
+logger = logging.getLogger("rpv.service")
+
+_BODY_LIMIT = 1024 * 1024  # 1 MiB
+_APPLY_BODY_LIMIT = 8 * 1024 * 1024  # 8 MiB
+_MAX_USER_BYTES = 256
+_MAX_PASSWORD_BYTES = 1024
+_MAX_APPLY_RECORDS = 1000
+_MAX_ENVELOPE_BYTES = 64 * 1024  # per-entry cap for /v1/apply and /v1/rekey
+_MIN_TOKEN_CHARS = 32
+_DRAIN_EXTRA = 16 * 1024 * 1024
+_DUMMY_SALT = hashlib.sha256(b"rpv-keyholder-dummy-salt-v1").digest()[:SALT_LEN]
+
+
+class ApiError(Exception):
+    def __init__(self, status: int, message: str, headers: dict[str, str] | None = None):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+        self.headers = headers or {}
+
+
+class _ArgonLimiter:
+    """Non-blocking bound on concurrent Argon2 computations."""
+
+    def __init__(self, maximum: int) -> None:
+        if maximum < 1:
+            raise ValueError("max concurrent Argon2 computations must be >= 1")
+        self._sem = threading.BoundedSemaphore(maximum)
+        self.maximum = maximum
+
+    def acquire(self) -> None:
+        if not self._sem.acquire(blocking=False):
+            raise ApiError(
+                503,
+                "too many concurrent password hashes; retry shortly",
+                headers={"Retry-After": "1"},
+            )
+
+    def release(self) -> None:
+        self._sem.release()
+
+
+async def _argon(password: bytes, salt: bytes, params: Argon2Params, limiter: _ArgonLimiter) -> bytes:
+    limiter.acquire()
+    try:
+        return await asyncio.to_thread(argon2id_hash, password, salt, params)
+    finally:
+        limiter.release()
+
+
+def _protect(key: MRCVKey, uid: bytes, x: bytes) -> bytes:
+    return ModuleRCV().protect(key, uid, x)
+
+
+def _verify(key: MRCVKey, uid: bytes, x: bytes, record: bytes) -> bool:
+    return ModuleRCV().verify(key, uid, x, record)
+
+
+def _bring_record(record: bytes, tokens: tuple[bytes, ...]) -> bytes:
+    scheme = ModuleRCV()
+    for token in tokens:
+        record = scheme.apply(token, record)
+    return record
+
+
+def _rekey_one(text: str, snap: KeystoreSnapshot) -> str | None:
+    """Bring one envelope to the snapshot epoch and rekey it; None on any
+    rejection (caller keeps the entry unchanged and reports it failed)."""
+    try:
+        env = decode_envelope(text)
+    except ValueError:
+        return None
+    creation = record_creation_epoch(env.record)
+    if (
+        creation is None
+        or env.epoch > snap.epoch
+        or creation > env.epoch
+        or creation > snap.epoch
+        or creation < snap.min_creation_epoch
+    ):
+        return None
+    record = env.record
+    if env.epoch < snap.epoch:
+        try:
+            record = _bring_record(record, tuple(snap.tokens[env.epoch : snap.epoch]))
+        except Exception:
+            return None
+    try:
+        rekeyed = ModuleRCV().rekey(snap.key, record)
+    except Exception:
+        return None
+    if rekeyed is None:
+        return None
+    try:
+        return encode_envelope(snap.epoch, env.params, env.salt, rekeyed)
+    except Exception:
+        return None
+
+
+def _rekey_envelopes(
+    records: list[str], snap: KeystoreSnapshot
+) -> tuple[list[str], list[int]]:
+    out: list[str] = []
+    failed: list[int] = []
+    for idx, text in enumerate(records):
+        new = _rekey_one(text, snap)
+        if new is None:
+            out.append(text)
+            failed.append(idx)
+        else:
+            out.append(new)
+    return out, failed
+
+
+def _validate_envelope_entries(records: object) -> list[str]:
+    """Shared /v1/apply + /v1/rekey input validation: a list of at most
+    1000 strings, each UTF-8-encodable and at most 64 KiB, else 400."""
+    if not isinstance(records, list):
+        raise ApiError(400, "records must be an array")
+    if len(records) > _MAX_APPLY_RECORDS:
+        raise ApiError(400, f"records must contain at most {_MAX_APPLY_RECORDS} entries")
+    for entry in records:
+        if not isinstance(entry, str):
+            raise ApiError(400, "records entries must be strings")
+        try:
+            encoded = entry.encode("utf-8")
+        except UnicodeEncodeError:
+            raise ApiError(400, "records entries must be valid UTF-8 text") from None
+        if len(encoded) > _MAX_ENVELOPE_BYTES:
+            raise ApiError(400, "records entries must be at most 64 KiB")
+    return records
+
+
+async def _read_body_limited(request: Request, limit: int) -> bytes:
+    content_length = request.headers.get("content-length")
+    if content_length is not None:
+        try:
+            declared = int(content_length)
+        except ValueError:
+            declared = -1
+        if declared > limit + _DRAIN_EXTRA:
+            raise ApiError(413, "request body too large")
+    chunks: list[bytes] = []
+    total = 0
+    too_large = False
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        total += len(chunk)
+        if total > limit:
+            too_large = True
+            chunks.clear()
+            if total > limit + _DRAIN_EXTRA:
+                break
+        elif not too_large:
+            chunks.append(chunk)
+    if too_large:
+        raise ApiError(413, "request body too large")
+    return b"".join(chunks)
+
+
+async def _read_json_object(
+    request: Request, limit: int, *, allow_empty: bool = False
+) -> dict[str, Any]:
+    body = await _read_body_limited(request, limit)
+    if not body.strip():
+        if allow_empty:
+            return {}
+        raise ApiError(400, "request body must be a JSON object")
+    def _reject_constant(value: str) -> Any:
+        raise ValueError(f"invalid JSON constant {value!r}")
+
+    try:
+        data = json.loads(
+            body.decode("utf-8"), parse_constant=_reject_constant
+        )
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        # ValueError covers JSONDecodeError and oversized integers
+        # (Python's int-digit limit); RecursionError covers deeply
+        # nested bodies.  NaN/Infinity are rejected via parse_constant.
+        raise ApiError(400, "request body is not valid JSON") from None
+    if not isinstance(data, dict):
+        raise ApiError(400, "request body must be a JSON object")
+    return data
+
+
+def _field_bytes(data: dict[str, Any], name: str, max_len: int) -> bytes:
+    value = data.get(name)
+    if not isinstance(value, str):
+        raise ApiError(400, f"{name} must be a string")
+    try:
+        encoded = value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ApiError(400, f"{name} is not valid UTF-8 text") from None
+    if not 1 <= len(encoded) <= max_len:
+        raise ApiError(400, f"{name} must be 1..{max_len} UTF-8 bytes")
+    return encoded
+
+
+def _presented_token(request: Request) -> str | None:
+    auth = request.headers.get("authorization")
+    if not auth:
+        return None
+    scheme, _, token = auth.partition(" ")
+    if scheme.lower() != "bearer" or not token or token.strip() != token or " " in token:
+        return None
+    return token
+
+
+def _token_matches(presented: str | None, expected: str) -> bool:
+    if presented is None:
+        return False
+    return hmac.compare_digest(presented.encode("utf-8"), expected.encode("utf-8"))
+
+
+def _endpoint(fn: Callable[[Request], Awaitable[JSONResponse]]) -> Callable[[Request], Awaitable[JSONResponse]]:
+    @functools.wraps(fn)
+    async def wrapper(request: Request) -> JSONResponse:
+        try:
+            return await fn(request)
+        except ApiError as exc:
+            return JSONResponse(
+                {"error": exc.message}, status_code=exc.status, headers=exc.headers
+            )
+        except Exception:
+            logger.exception("unhandled error in %s", getattr(fn, "__name__", "endpoint"))
+            return JSONResponse({"error": "internal error"}, status_code=500)
+
+    return wrapper
+
+
+def create_app(
+    keystore: Keystore,
+    *,
+    api_token: str,
+    admin_token: str,
+    argon_params: Argon2Params = OWASP_MIN,
+    max_concurrent_argon: int = 8,
+) -> Starlette:
+    for name, token in (("api token", api_token), ("admin token", admin_token)):
+        if not isinstance(token, str) or len(token) < _MIN_TOKEN_CHARS:
+            raise ValueError(f"{name} must be at least {_MIN_TOKEN_CHARS} characters")
+        if any(not 33 <= ord(ch) <= 126 for ch in token):
+            raise ValueError(
+                f"{name} must contain only printable non-space ASCII characters"
+            )
+    if hmac.compare_digest(api_token, admin_token):
+        raise ValueError("api token and admin token must be different")
+    limiter = _ArgonLimiter(max_concurrent_argon)
+
+    def require_api(request: Request) -> None:
+        if not _token_matches(_presented_token(request), api_token):
+            logger.warning("rejected request with missing or bad api token")
+            raise ApiError(
+                401,
+                "unauthorized",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+    def require_admin(request: Request) -> None:
+        presented = _presented_token(request)
+        if _token_matches(presented, admin_token):
+            return
+        logger.warning("rejected request with missing or bad admin token")
+        if _token_matches(presented, api_token):
+            raise ApiError(403, "admin token required")
+        raise ApiError(401, "unauthorized", headers={"WWW-Authenticate": "Bearer"})
+
+    @_endpoint
+    async def health(request: Request) -> JSONResponse:
+        snap = keystore.snapshot()
+        return JSONResponse(
+            {
+                "status": "ok",
+                "epoch": snap.epoch,
+                "min_creation_epoch": snap.min_creation_epoch,
+            }
+        )
+
+    @_endpoint
+    async def register(request: Request) -> JSONResponse:
+        require_api(request)
+        data = await _read_json_object(request, _BODY_LIMIT)
+        uid = _field_bytes(data, "user", _MAX_USER_BYTES)
+        password = _field_bytes(data, "password", _MAX_PASSWORD_BYTES)
+        snap = keystore.snapshot()
+        salt = os.urandom(SALT_LEN)
+        x = await _argon(password, salt, argon_params, limiter)
+        record = await asyncio.to_thread(_protect, snap.key, uid, x)
+        envelope = encode_envelope(snap.epoch, argon_params, salt, record)
+        return JSONResponse({"record": envelope})
+
+    @_endpoint
+    async def verify(request: Request) -> JSONResponse:
+        require_api(request)
+        data = await _read_json_object(request, _BODY_LIMIT)
+        uid = _field_bytes(data, "user", _MAX_USER_BYTES)
+        password = _field_bytes(data, "password", _MAX_PASSWORD_BYTES)
+        record_field = data.get("record")
+        if record_field is not None and not isinstance(record_field, str):
+            raise ApiError(400, "record must be a string or null")
+        snap = keystore.snapshot()
+        snapshot = snap.key
+        env = None
+        if isinstance(record_field, str):
+            try:
+                env = decode_envelope(record_field)
+            except ValueError:
+                env = None
+        # Cheap envelope checks first (unparsable, future epoch, creation
+        # epoch inconsistent or retired below the floor).  On rejection
+        # run the dummy Argon2 with the configured parameters, so the
+        # timing does not reveal which case happened (envelope params
+        # and chain length of accepted records remain visible by
+        # construction; Argon2 dominates the rest).
+        creation = record_creation_epoch(env.record) if env is not None else None
+        if (
+            env is None
+            or creation is None
+            or env.epoch > snap.epoch
+            or creation > env.epoch
+            or creation > snap.epoch
+            or creation < snap.min_creation_epoch
+        ):
+            await _argon(password, _DUMMY_SALT, argon_params, limiter)
+            return JSONResponse({"ok": False})
+        x = await _argon(password, env.salt, env.params, limiter)
+        record = env.record
+        if env.epoch < snapshot.epoch:
+            try:
+                record = await asyncio.to_thread(
+                    _bring_record,
+                    record,
+                    tuple(snapshot.issued_tokens[env.epoch : snapshot.epoch]),
+                )
+            except Exception:
+                return JSONResponse({"ok": False})
+        try:
+            ok = await asyncio.to_thread(_verify, snapshot, uid, x, record)
+        except Exception:
+            ok = False
+        if not ok:
+            return JSONResponse({"ok": False})
+        if creation >= snapshot.epoch and env.params == argon_params:
+            return JSONResponse({"ok": True})
+        # Refresh: move the record to the current epoch, and to the
+        # configured Argon2 parameters (with a fresh salt) if they differ.
+        try:
+            if env.params != argon_params:
+                try:
+                    fresh_salt = os.urandom(SALT_LEN)
+                    fresh_x = await _argon(password, fresh_salt, argon_params, limiter)
+                except ApiError as exc:
+                    if exc.status == 503:
+                        return JSONResponse({"ok": True})
+                    raise
+                fresh_record = await asyncio.to_thread(_protect, snapshot, uid, fresh_x)
+                refreshed = encode_envelope(
+                    snapshot.epoch, argon_params, fresh_salt, fresh_record
+                )
+            else:
+                fresh_record = await asyncio.to_thread(_protect, snapshot, uid, x)
+                refreshed = encode_envelope(
+                    snapshot.epoch, env.params, env.salt, fresh_record
+                )
+        except Exception:
+            logger.exception("failed to build refreshed record")
+            return JSONResponse({"ok": True})
+        return JSONResponse({"ok": True, "record": refreshed})
+
+    @_endpoint
+    async def rotate(request: Request) -> JSONResponse:
+        require_admin(request)
+        await _read_json_object(request, _BODY_LIMIT, allow_empty=True)
+        try:
+            new_key = await asyncio.to_thread(keystore.rotate)
+        except Exception:
+            logger.exception("key rotation failed")
+            raise ApiError(500, "rotation failed") from None
+        token = new_key.issued_tokens[-1] if new_key.issued_tokens else b""
+        logger.info("rotated to epoch %d", new_key.epoch)
+        return JSONResponse({"epoch": new_key.epoch, "token_bytes": len(token)})
+
+    @_endpoint
+    async def apply(request: Request) -> JSONResponse:
+        require_api(request)
+        data = await _read_json_object(request, _APPLY_BODY_LIMIT)
+        records = _validate_envelope_entries(data.get("records"))
+        snap = keystore.snapshot()
+        updated = await asyncio.to_thread(
+            apply_tokens_to_envelopes, records, snap.tokens, snap.epoch
+        )
+        return JSONResponse({"records": updated})
+
+    @_endpoint
+    async def rekey(request: Request) -> JSONResponse:
+        require_api(request)
+        data = await _read_json_object(request, _APPLY_BODY_LIMIT)
+        records = _validate_envelope_entries(data.get("records"))
+        snap = keystore.snapshot()
+        updated, failed = await asyncio.to_thread(_rekey_envelopes, records, snap)
+        return JSONResponse({"records": updated, "failed": failed})
+
+    @_endpoint
+    async def tokens(request: Request) -> JSONResponse:
+        require_api(request)
+        snap = keystore.snapshot()
+        return JSONResponse(
+            {
+                "epoch": snap.epoch,
+                "tokens": [base64.b64encode(t).decode("ascii") for t in snap.tokens],
+            }
+        )
+
+    @_endpoint
+    async def retire(request: Request) -> JSONResponse:
+        require_admin(request)
+        data = await _read_json_object(request, _BODY_LIMIT)
+        before_epoch = data.get("before_epoch")
+        if type(before_epoch) is not int:
+            raise ApiError(400, "before_epoch must be an integer")
+        snap = keystore.snapshot()
+        if before_epoch > snap.epoch:
+            raise ApiError(400, "before_epoch must not exceed the current epoch")
+        if before_epoch < snap.min_creation_epoch:
+            raise ApiError(400, "min_creation_epoch can never decrease")
+        try:
+            new_snap = await asyncio.to_thread(keystore.retire, before_epoch)
+        except KeystoreError as exc:
+            raise ApiError(400, str(exc)) from None
+        except Exception:
+            logger.exception("retire failed")
+            raise ApiError(500, "retire failed") from None
+        return JSONResponse(
+            {
+                "epoch": new_snap.epoch,
+                "min_creation_epoch": new_snap.min_creation_epoch,
+            }
+        )
+
+    app = Starlette(
+        routes=[
+            Route("/v1/health", health, methods=["GET"]),
+            Route("/v1/register", register, methods=["POST"]),
+            Route("/v1/verify", verify, methods=["POST"]),
+            Route("/v1/rotate", rotate, methods=["POST"]),
+            Route("/v1/apply", apply, methods=["POST"]),
+            Route("/v1/rekey", rekey, methods=["POST"]),
+            Route("/v1/tokens", tokens, methods=["GET"]),
+            Route("/v1/retire", retire, methods=["POST"]),
+        ]
+    )
+    app.state.keystore = keystore
+    app.state.argon_params = argon_params
+    app.state.max_concurrent_argon = max_concurrent_argon
+    return app

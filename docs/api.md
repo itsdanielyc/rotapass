@@ -1,0 +1,276 @@
+# rpv-keyholder API
+
+Base URL: `http://<host>:<port>` (default `http://127.0.0.1:8000`).
+All request and response bodies are JSON (`Content-Type:
+application/json`) except that binary data inside them is base64.
+
+## Authentication
+
+Every endpoint except `GET /v1/health` requires
+`Authorization: Bearer <token>`:
+
+- `RPV_API_TOKEN` — register, verify, apply, rekey, tokens.
+- `RPV_ADMIN_TOKEN` — rotate and retire only. The API token gets `403`
+  here; missing/wrong tokens get `401`.
+
+Compare failure is uniform: `401 {"error": "unauthorized"}`.
+
+## Errors and limits
+
+| Status | Meaning |
+| --- | --- |
+| `200` | Success (note: a *failed login* is `200 {"ok": false}`, never `401`) |
+| `400` | Malformed JSON, wrong types, or field out of range |
+| `401` | Missing or wrong bearer token |
+| `403` | API token presented to `/v1/rotate` or `/v1/retire` |
+| `413` | Body too large (1 MiB; 8 MiB for `/v1/apply` and `/v1/rekey`) |
+| `503` | Too many concurrent Argon2 computations; retry after `Retry-After` (1 s) |
+| `500` | Internal failure (e.g. cannot persist a rotation) |
+
+Limits: `user` 1–256 UTF-8 bytes, `password` 1–1024 UTF-8 bytes.
+**Use a stable, never-reused user id** (an immutable account id, not an
+email address that can change): the id is cryptographically bound into
+the record.
+
+## Endpoints
+
+### `GET /v1/health`
+
+No auth. `200 {"status": "ok", "epoch": <int>, "min_creation_epoch": <int>}`
+— reveals nothing else. `min_creation_epoch` is the retirement floor:
+records created below it are rejected.
+
+### `POST /v1/register`
+
+```json
+{"user": "alice", "password": "correct horse battery staple"}
+```
+
+`200 {"record": "rpv1.…"}`
+Store `record` as the user's credential string. Treat it as opaque;
+length is about 6.2 KB.
+
+### `POST /v1/verify`
+
+```json
+{"user": "alice", "password": "…", "record": "rpv1.…"}
+```
+
+`record` may be `null` (unknown user). Responses:
+
+- `200 {"ok": true}` — password correct, record already current.
+- `200 {"ok": true, "record": "rpv1.…"}`
+  — password correct, and the record was refreshed (its creation epoch
+  is older than the current key epoch, or its Argon2 parameters differ
+  from the configured ones). **Store the new record**, replacing the
+  old one. (A changed *salt alone* does not trigger a refresh — it
+  changes the Argon2 output, so verification simply fails.)
+- `200 {"ok": false}` — wrong password, wrong user, unparsable or
+  tampered record, another user's record, a record from a different
+  key holder, or a record created below the retirement floor
+  (`min_creation_epoch`). The service always runs Argon2id — including
+  a dummy hash on cheap-envelope rejections — so Argon2 dominates the
+  timing, but envelope parameters and chain length remain visible in
+  timing by construction; bad records never produce a 5xx.
+
+On success with a stale record the service brings it to the current
+epoch with the public tokens and returns a freshly created record;
+your app does not need to do any cryptography.
+
+### `POST /v1/rotate` (admin token)
+
+Body `{}` or empty. Creates the next epoch, persists the new state
+atomically, then responds
+`200 {"epoch": <new epoch>, "token_bytes": 11561}`.
+
+### `POST /v1/apply`
+
+```json
+{"records": ["rpv1.…", "rpv1.…"]}
+```
+
+`200 {"records": […]}` — each record brought to the current epoch using
+only public tokens; unparsable entries are returned unchanged. At most
+1000 records per call, each entry a string of at most 64 KiB (anything
+else is a `400` for the whole request). Use after rotation to update a
+whole user table in batches, or skip it and let `/v1/verify` refresh
+lazily at login. Note `/v1/apply` keeps each record's creation epoch —
+see `/v1/rekey` for recreating records at the current epoch.
+
+### `POST /v1/rekey`
+
+```json
+{"records": ["rpv1.…", "rpv1.…"]}
+```
+
+`200 {"records": […], "failed": [<indices>]}` — each record is brought
+to the current epoch with the public tokens and then recreated,
+without the password, as a fresh record created at the current epoch
+(same envelope salt and Argon2 parameters). Entries that cannot be
+rekeyed (unparsable, tampered, created below the retirement floor, or
+from a different key holder) are returned unchanged and listed in
+`failed`. At most 1000 records per call, each entry a string of at most
+64 KiB (anything else is a `400` for the whole request). Run this over
+every stored record after a rotation, before `/v1/retire` — see
+`docs/keyholder.md` ("Rotating keys").
+
+### `POST /v1/retire` (admin token)
+
+```json
+{"before_epoch": 3}
+```
+
+`200 {"epoch": <int>, "min_creation_epoch": <int>}` — records created
+below `before_epoch` are rejected by `/v1/verify` and `/v1/rekey`.
+`before_epoch` must be an integer no greater than the current epoch
+and must never decrease the floor; violations are `400`. The API token
+gets `403`. Retiring before every stored record has been rekeyed locks
+those users out, so treat this as a separate, deliberate step. The
+offline equivalent is `rpv-keyholder retire --state … --before-epoch N`.
+
+### `GET /v1/tokens`
+
+`200 {"epoch": <int>, "tokens": ["<base64 token>", …]}` — the public
+rotation tokens, e.g. for audits. Token *i* moves records from epoch
+*i* to *i+1*.
+
+## curl examples
+
+```sh
+BASE=http://127.0.0.1:8000
+API="replace-with-your-api-token"
+ADMIN="replace-with-your-admin-token"
+
+# Register and verify
+curl -s -X POST $BASE/v1/register \
+  -H "Authorization: Bearer $API" -H 'Content-Type: application/json' \
+  -d '{"user":"alice","password":"correct horse battery staple"}'
+
+curl -s -X POST $BASE/v1/verify \
+  -H "Authorization: Bearer $API" -H 'Content-Type: application/json' \
+  -d '{"user":"alice","password":"correct horse battery staple","record":"rpv1.…"}'
+
+# Rotate (admin), then apply to a batch of stored records
+curl -s -X POST $BASE/v1/rotate \
+  -H "Authorization: Bearer $ADMIN" -H 'Content-Type: application/json' -d '{}'
+curl -s -X POST $BASE/v1/apply \
+  -H "Authorization: Bearer $API" -H 'Content-Type: application/json' \
+  -d '{"records":["rpv1.…"]}'
+```
+
+## Client snippets
+
+The app-side contract in every language: store one record string per
+user; on register save the returned record; on login, if verify returns
+a `record`, save it in place of the old one before responding.
+
+### Node.js (fetch)
+
+```js
+const BASE = "http://127.0.0.1:8000";
+const API_TOKEN = process.env.RPV_API_TOKEN;
+
+async function kh(path, body) {
+  const res = await fetch(BASE + path, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${API_TOKEN}`,
+    },
+    body: JSON.stringify(body),
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(`keyholder ${path}: ${res.status} ${JSON.stringify(data)}`);
+  return data;
+}
+
+// Registration: store `record` in the users table.
+const { record } = await kh("/v1/register", { user: String(userId), password });
+
+// Login: verify, and persist a refreshed record if one comes back.
+const stored = /* record string from your DB, or null */;
+const result = await kh("/v1/verify", { user: String(userId), password, record: stored });
+if (!result.ok) { /* reject login */ }
+if (result.record) { /* UPDATE users SET record = result.record WHERE id = userId */ }
+```
+
+### PHP (curl)
+
+```php
+<?php
+function kh_post(string $path, array $body): array {
+    $ch = curl_init('http://127.0.0.1:8000' . $path);
+    curl_setopt_array($ch, [
+        CURLOPT_POST => true,
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_HTTPHEADER => [
+            'Content-Type: application/json',
+            'Authorization: Bearer ' . getenv('RPV_API_TOKEN'),
+        ],
+        CURLOPT_POSTFIELDS => json_encode($body),
+    ]);
+    $raw = curl_exec($ch);
+    $status = curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+    curl_close($ch);
+    $data = json_decode($raw, true);
+    if ($status !== 200 || !is_array($data)) {
+        throw new RuntimeException("keyholder $path: HTTP $status");
+    }
+    return $data;
+}
+
+// $recordFromDb may be null for an unknown user.
+$result = kh_post('/v1/verify', [
+    'user' => (string) $userId,
+    'password' => $password,
+    'record' => $recordFromDb,
+]);
+if (!($result['ok'] ?? false)) { /* reject login */ }
+if (isset($result['record'])) { /* UPDATE users SET record = … */ }
+```
+
+### Go (net/http)
+
+```go
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+)
+
+type verifyResponse struct {
+	OK     bool   `json:"ok"`
+	Record string `json:"record,omitempty"`
+}
+
+func verify(userID, password string, stored *string) (verifyResponse, error) {
+	body, _ := json.Marshal(map[string]any{
+		"user": userID, "password": password, "record": stored,
+	})
+	req, err := http.NewRequest(http.MethodPost, "http://127.0.0.1:8000/v1/verify", bytes.NewReader(body))
+	if err != nil {
+		return verifyResponse{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+os.Getenv("RPV_API_TOKEN"))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return verifyResponse{}, err
+	}
+	defer resp.Body.Close()
+	var out verifyResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return verifyResponse{}, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return verifyResponse{}, fmt.Errorf("keyholder: %s", resp.Status)
+	}
+	return out, nil
+}
+
+// Login flow: if out.OK and out.Record != "" { /* save out.Record */ }
+```

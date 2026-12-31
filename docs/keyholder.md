@@ -1,0 +1,231 @@
+# rpv-keyholder: language-neutral password verification service
+
+`rpv-keyholder` is a small HTTP+JSON service that performs all password
+cryptography (Argon2id, then the ModuleRCV post-quantum rotatable
+verifier) on behalf of an application written in any language. The
+application never sees a password hash it can compute itself: it stores
+**one opaque string per user** (the *record*, see `docs/api.md`) and
+calls the service to register and to log in.
+
+> **Plain statement:** ModuleRCV is unaudited research cryptography. The
+> Argon2id around it is standard and well reviewed; the rotatable-verifier
+> core is a research prototype and has **not** been audited, formally
+> verified, or run through a lattice estimator. Do not deploy this for
+> real user accounts without an independent security review. This
+> document describes what the code does, not a security guarantee.
+
+## How it fits together
+
+- Your app calls `POST /v1/register {user, password}` and stores the
+  returned `record` string in its database.
+- At login it calls `POST /v1/verify {user, password, record}`. The
+  service runs Argon2id with the salt and parameters stored in the
+  envelope, then checks the result against the ModuleRCV record. On
+  success it may also return a replacement `record` (after a key
+  rotation, or if the configured Argon2 parameters changed) — store it
+  in place of the old one.
+- Rotating the key holder's secret does not invalidate stored records:
+  `POST /v1/rotate` (admin token) issues a public token, and any record
+  can be brought forward to the new epoch with `POST /v1/apply` (or
+  recreated at the new epoch with `POST /v1/rekey`), or simply left
+  alone and handled transparently at next login. See "Rotating keys"
+  for the full rotate → rekey → retire sequence.
+
+The user id is bound into the record. **Use a stable, never-reused user
+id** (for example an immutable numeric account id). Do not use an email
+address or username that can change or be recycled: the same person
+under a different id will not verify.
+
+## Setup
+
+You need three secrets, all distinct:
+
+| Secret | Where | Notes |
+| --- | --- | --- |
+| Master key | `RPV_MASTER_KEY` (base64, 32 bytes) or `RPV_MASTER_KEY_FILE` (path to a file containing it, e.g. a Docker secret) | Encrypts the key-holder state file. Generate with `rpv-keyholder gen-master-key`. |
+| API token | `RPV_API_TOKEN` (≥ 32 characters) | For register/verify/apply/rekey/tokens. Held by your app server. |
+| Admin token | `RPV_ADMIN_TOKEN` (≥ 32 characters, different from the API token) | For rotate/retire only. Keep it offline / in a secrets manager; the API token cannot rotate or retire. |
+
+```sh
+export RPV_MASTER_KEY="$(rpv-keyholder gen-master-key)"
+export RPV_API_TOKEN="…at least 32 random characters…"
+export RPV_ADMIN_TOKEN="…a different secret, at least 32 characters…"
+
+rpv-keyholder init --state /var/lib/rpv-keyholder/state.bin
+rpv-keyholder serve --state /var/lib/rpv-keyholder/state.bin --host 127.0.0.1 --port 8000
+```
+
+`serve` refuses to start if a token is missing or shorter than 32
+characters, contains whitespace or non-printable/non-ASCII characters,
+if the two tokens are equal, if the master key is missing, or if the
+state file cannot be decrypted with it (wrong master key or corrupt
+file). Before `serve`, check state with `rpv-keyholder status --state …`
+(prints epoch, token count and `min_creation_epoch` only). Only one
+process may hold a state file at a time: `serve` and the offline
+`init`/`rotate`/`retire` commands hold an interprocess lock
+(`<state>.lock`) and a second holder refuses to start.
+
+The service speaks plain HTTP. Run it on loopback or a private network,
+or behind a TLS-terminating proxy you control — the bearer tokens (and
+passwords in transit between your app and the service) are only as
+confidential as that channel.
+
+### Docker
+
+```sh
+export RPV_API_TOKEN="…at least 32 random characters…"
+export RPV_ADMIN_TOKEN="…a different secret, at least 32 characters…"
+# Put the master key (from `rpv-keyholder gen-master-key`) in ./rpv_master_key.txt
+# and keep that file out of version control.
+docker compose up --build
+```
+
+The image runs as a non-root user, keeps state in the `keyholder-state`
+volume at `/data/state.bin`, and takes the master key from
+`RPV_MASTER_KEY_FILE=/run/secrets/rpv_master_key` (a bind-mounted secret
+file) plus `RPV_API_TOKEN` / `RPV_ADMIN_TOKEN` from the environment. The
+compose example binds port 8000 to host loopback only; put a TLS proxy
+in front if it must be reachable from elsewhere. **Initialize the state
+file once** against the same volume — for example with a one-off
+container that shares the volume and the master-key secret:
+`docker compose run --rm keyholder rpv-keyholder init --state /data/state.bin`
+— before first use. The service refuses to start against a missing
+state file rather than inventing one.
+
+## Rotating keys
+
+Planned rotation (compromise response or routine hygiene) is three
+steps, in this order:
+
+1. **Rotate.** Call `POST /v1/rotate` with the admin token (or stop the
+   service and run `rpv-keyholder rotate --state …`). The new epoch's
+   state is persisted atomically **before** the endpoint responds.
+2. **Rekey every stored record.** Call `POST /v1/rekey` (API token, at
+   most 1000 records per call) over the whole user table, in batches,
+   and keep the `failed` indices: those records are returned unchanged
+   and must be investigated (they are corrupt, from another key holder,
+   or already retired). Rekey brings each record forward with the
+   public tokens and then recreates it, keylessly from the password's
+   point of view, as a fresh record *created at the current epoch* —
+   `/v1/apply` alone is not enough, because it leaves the creation
+   epoch unchanged. Rekey also resets the accumulated update noise.
+3. **Retire the old creation epochs.** Only once the rekey pass has
+   finished (no `failed` entries left unaccounted for), call
+   `POST /v1/retire {"before_epoch": <new epoch>}` with the admin token
+   (or run `rpv-keyholder retire --state … --before-epoch <new epoch>`
+   offline). Records created below that epoch are then rejected by
+   `/v1/verify` and `/v1/rekey`. The floor can never decrease, and
+   cannot exceed the current epoch.
+
+**Why rekey + retire make one rotation enough after a key theft.**
+Anyone holding a retired epoch-`c` secret plus the public tokens could
+otherwise keep attacking and forging records created at epoch `<= c`
+offline, forever. After the three steps, that stolen secret is useless
+against the current database: it can neither recreate records created
+at the new epoch (updates are one-way — the old secret and the tokens
+do not yield the new secret) nor forge old-epoch records (every
+creation epoch the stolen key could claim is retired and rejected).
+
+**Lockout warning:** retiring *before* the rekey pass has finished
+locks out every user whose record has not been rekeyed yet — their
+logins fail until their record is re-created (e.g. by a password reset
+through `/v1/register`). That is why retire is a separate, explicit
+step rather than something rotation does automatically: finish step 2
+first, then retire.
+
+Registration and verification are safe to run concurrently with
+rotation: each request works on one immutable snapshot of the key
+(epoch, tokens, retirement floor and secret together). Old tokens stay
+in the state file — they are still needed to bring records forward and
+to re-derive older secrets during verification/rekey.
+
+## Backups — read this before deploying
+
+- **Losing the state file *or* the master key means every user must
+  reset their password.** There is no recovery: without the current
+  secret, no stored record can be verified at any epoch. Treat the pair
+  like a CA private key.
+- Back up the state file and the master key **separately** (different
+  storage, different access control). The state file alone is useless
+  without the master key; together they are the whole key holder.
+- Writes are atomic (temp file + fsync + rename), so a copy taken at any
+  moment is either the complete old state or the complete new one.
+  Still, prefer backups taken while rotation is not in flight, and
+  **test restores**: copy state + master key to a spare host, run the
+  service, and verify a known user. An untested backup is a hope, not a
+  backup.
+- The state file contains the current secret in encrypted form plus all
+  issued public tokens. Anyone who obtains both files gets the key
+  holder, including every older epoch (see below).
+
+## What is and is not protected
+
+**Protected against a database-only leak.** The stored record is not a
+password hash an attacker can grind offline: verifying a guess requires
+the key holder's secret (ModuleRCV derives each record deterministically
+from the secret, the user id and the Argon2id output). Someone with only
+your database can see opaque strings, salts and Argon2 parameters, but
+cannot test password guesses without the service — they would have to
+submit guesses through `/v1/verify`, which your app can rate-limit and
+monitor. Tampering with a stored record makes login fail rather than
+succeed (exact-recomputation check).
+
+**Key rotation limits one direction of damage.** Public rotation tokens
+move records from an old key to a new one, but an old key plus the tokens
+does not reveal the new key (that would require solving Module-LWE).
+So an expired/leaked *old* key cannot expose records *created at the
+new epoch* — but it stays sensitive for records created at or before
+its own epoch (offline dictionary attacks and forgeries claiming that
+creation epoch) until those records are rekeyed to the current epoch
+and the old epochs retired (see "Rotating keys").
+
+**Not protected:**
+
+- **Compromise of the key holder itself** (state file + master key, or a
+  running process/memory): the current secret plus the stored tokens
+  reveals every older secret (the scheme's known backward leak), so all
+  epochs are exposed. After a suspected compromise, rotate, rekey every
+  stored record and retire the old epochs (see "Rotating keys") — that
+  sequence is what limits the damage to one rotation. Records you
+  cannot rekey (corrupt or missing) still need forced password resets,
+  and assume passwords may already have been cracked offline while the
+  old secret was live.
+- **Compromise of your app server / API token:** the caller of the
+  service can register and test passwords online. The API token is a
+  single shared secret for all users — there is no per-user authority,
+  and leaking it means anyone who reaches the service can try guesses.
+  Protect it like a database credential, and rate-limit login attempts
+  in your app.
+- **Passwords in transit and at rest in your app:** the service receives
+  plaintext passwords from your app over HTTP on your private network,
+  and your app necessarily handles them at login/registration. TLS (or
+  loopback) between app and service is your responsibility.
+- **Rollback:** if an attacker can restore an old copy of a user's
+  record from a database backup, applying later public tokens makes it
+  valid again for the old password. If you change a user's password,
+  register a fresh record (new salt via `/v1/register`) rather than
+  relying on rotation.
+- **Weak passwords** remain guessable online through the verify
+  endpoint, and Argon2 parameters chosen too cheaply (the `--argon2
+  test` preset exists for tests only — never use it in production) would
+  weaken the offline margin if the secret ever leaked.
+- Availability, traffic analysis, and user enumeration by *your app's*
+  behaviour are out of scope. (The service always runs Argon2id on
+  verify, including on cheap-envelope rejections, so Argon2 dominates
+  the timing — but envelope parameters and verification chain length
+  are visible in timing by construction, so do not rely on timing
+  indistinguishability beyond that.)
+
+## Configuration summary
+
+- `RPV_MASTER_KEY` / `RPV_MASTER_KEY_FILE` — master key (see above).
+- `RPV_API_TOKEN`, `RPV_ADMIN_TOKEN` — bearer tokens, ≥ 32 printable
+  non-space ASCII characters, distinct.
+- `serve --argon2 owasp|test` — Argon2id parameters for new/refreshed
+  records (default `owasp`: m = 19 MiB, t = 2, p = 1). Changing this
+  triggers a refresh (new salt + parameters) at next successful login.
+- Request limits: user 1–256 UTF-8 bytes, password 1–1024 UTF-8 bytes,
+  body ≤ 1 MiB (≤ 8 MiB for `/v1/apply` and `/v1/rekey`, ≤ 1000 records
+  per call, each entry a string of at most 64 KiB),
+  at most 8 concurrent Argon2 computations (excess → `503` with
+  `Retry-After`).

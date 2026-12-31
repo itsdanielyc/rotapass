@@ -1,0 +1,161 @@
+"""Command line interface for rpv-keyholder."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import logging
+import os
+import sys
+from pathlib import Path
+
+from ..hashing import OWASP_MIN, TEST_ONLY
+from .app import create_app
+from .keystore import (
+    Keystore,
+    KeystoreError,
+    acquire_state_lock,
+    generate_master_key,
+    load_master_key_from_env,
+)
+
+__all__ = ["main"]
+
+_MIN_TOKEN_CHARS = 32
+
+
+def _load_keystore(state: Path) -> Keystore:
+    return Keystore.load(state, load_master_key_from_env())
+
+
+def _check_tokens() -> tuple[str, str]:
+    api = os.environ.get("RPV_API_TOKEN", "")
+    admin = os.environ.get("RPV_ADMIN_TOKEN", "")
+    for name, value in (("RPV_API_TOKEN", api), ("RPV_ADMIN_TOKEN", admin)):
+        if len(value) < _MIN_TOKEN_CHARS:
+            raise KeystoreError(
+                f"{name} must be set and at least {_MIN_TOKEN_CHARS} characters"
+            )
+        if any(not 33 <= ord(ch) <= 126 for ch in value):
+            raise KeystoreError(
+                f"{name} must contain only printable non-space ASCII characters"
+            )
+    if api == admin:
+        raise KeystoreError("RPV_API_TOKEN and RPV_ADMIN_TOKEN must be different")
+    return api, admin
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="rpv-keyholder",
+        description="HTTP+JSON password-verifier key holder (ModuleRCV).",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser(
+        "gen-master-key", help="print a new random master key (base64, 32 bytes)"
+    )
+
+    p_init = sub.add_parser("init", help="create a fresh epoch-0 state file")
+    p_init.add_argument("--state", required=True, type=Path, help="state file path")
+
+    p_serve = sub.add_parser("serve", help="run the HTTP service")
+    p_serve.add_argument("--state", required=True, type=Path, help="state file path")
+    p_serve.add_argument("--host", default="127.0.0.1")
+    p_serve.add_argument("--port", default=8000, type=int)
+    p_serve.add_argument(
+        "--argon2",
+        choices=["owasp", "test"],
+        default="owasp",
+        help="Argon2id parameter set for new/refreshed records (default: owasp)",
+    )
+
+    p_rotate = sub.add_parser(
+        "rotate", help="rotate to the next epoch offline (service stopped)"
+    )
+    p_rotate.add_argument("--state", required=True, type=Path, help="state file path")
+
+    p_retire = sub.add_parser(
+        "retire",
+        help="retire records created before an epoch (offline; service stopped)",
+    )
+    p_retire.add_argument("--state", required=True, type=Path, help="state file path")
+    p_retire.add_argument(
+        "--before-epoch", required=True, type=int, help="reject creation epochs below this"
+    )
+
+    p_status = sub.add_parser("status", help="show epoch and token count")
+    p_status.add_argument("--state", required=True, type=Path, help="state file path")
+
+    args = parser.parse_args(argv)
+
+    try:
+        if args.command == "gen-master-key":
+            print(base64.b64encode(generate_master_key()).decode("ascii"))
+            return 0
+
+        if args.command == "init":
+            with acquire_state_lock(args.state):
+                Keystore.create(args.state, load_master_key_from_env())
+            print(f"initialized key-holder state at epoch 0: {args.state}")
+            return 0
+
+        if args.command == "status":
+            ks = _load_keystore(args.state)
+            snap = ks.snapshot()
+            print(f"epoch: {snap.epoch}")
+            print(f"tokens: {len(snap.tokens)}")
+            print(f"min_creation_epoch: {snap.min_creation_epoch}")
+            return 0
+
+        if args.command == "rotate":
+            with acquire_state_lock(args.state):
+                ks = _load_keystore(args.state)
+                new_key = ks.rotate()
+            token = new_key.issued_tokens[-1] if new_key.issued_tokens else b""
+            print(f"epoch: {new_key.epoch}")
+            print(f"token_bytes: {len(token)}")
+            return 0
+
+        if args.command == "retire":
+            with acquire_state_lock(args.state):
+                ks = _load_keystore(args.state)
+                snap = ks.retire(args.before_epoch)
+            print(f"epoch: {snap.epoch}")
+            print(f"min_creation_epoch: {snap.min_creation_epoch}")
+            return 0
+
+        if args.command == "serve":
+            api_token, admin_token = _check_tokens()
+            with acquire_state_lock(args.state):
+                ks = _load_keystore(args.state)
+                params = OWASP_MIN if args.argon2 == "owasp" else TEST_ONLY
+                app = create_app(
+                    ks,
+                    api_token=api_token,
+                    admin_token=admin_token,
+                    argon_params=params,
+                )
+                logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+                import uvicorn
+
+                print(
+                    f"rpv-keyholder serving on {args.host}:{args.port} "
+                    f"(epoch {ks.epoch}, argon2={args.argon2})",
+                    flush=True,
+                )
+                uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+            return 0
+    except KeystoreError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(f"error: {exc.strerror or exc}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        return 0
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
