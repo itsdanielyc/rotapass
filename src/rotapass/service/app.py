@@ -404,6 +404,14 @@ def create_app(
         latest = keystore.snapshot()
         if creation >= latest.epoch and env.params == argon_params:
             return JSONResponse({"ok": True})
+        def ok_without_refresh() -> JSONResponse:
+            # Best effort: the stored record still works, so say ok without a
+            # new one. But if a retire made the stored record dead meanwhile,
+            # "ok" would strand the user: ask the caller to retry instead.
+            if creation < keystore.snapshot().min_creation_epoch:
+                raise ApiError(503, "key state is changing; retry", headers={"Retry-After": "1"})
+            return JSONResponse({"ok": True})
+
         # Refresh: move the record to the current epoch, and to the
         # configured Argon2 parameters (with a fresh salt) if they differ.
         try:
@@ -413,7 +421,7 @@ def create_app(
                     fresh_x = await _argon(password, salt, argon_params, limiter)
                 except ApiError as exc:
                     if exc.status == 503:
-                        return JSONResponse({"ok": True})
+                        return ok_without_refresh()
                     raise
                 params = argon_params
             else:
@@ -421,8 +429,8 @@ def create_app(
             snap, fresh_record = await mint(uid, fresh_x)
             refreshed = encode_envelope(snap.epoch, params, salt, fresh_record)
         except Exception:
-            logger.warning("could not build a refreshed record; returning ok without one")
-            return JSONResponse({"ok": True})
+            logger.exception("could not build a refreshed record")
+            return ok_without_refresh()
         return JSONResponse({"ok": True, "record": refreshed})
 
     @_endpoint

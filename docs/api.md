@@ -24,7 +24,7 @@ Compare failure is uniform: `401 {"error": "unauthorized"}`.
 | `401` | Missing or wrong bearer token |
 | `403` | API token presented to `/v1/rotate` or `/v1/retire` |
 | `413` | Body too large (1 MiB; 8 MiB for `/v1/apply` and `/v1/rekey`) |
-| `503` | Too many concurrent Argon2 computations; retry after `Retry-After` (1 s) |
+| `503` | Too many concurrent Argon2 computations, or a key rotation/retire landed mid-request; retry after `Retry-After` (1 s). Treat it like a timeout: the login is neither accepted nor refused. |
 | `500` | Internal failure (e.g. cannot persist a rotation) |
 
 Limits: `user` 1–256 UTF-8 bytes, `password` 1–1024 UTF-8 bytes.

@@ -1281,3 +1281,44 @@ def test_params_acceptable_requires_ints(bad):
 
     t, m, p = bad
     assert params_acceptable(Argon2Params(time_cost=t, memory_kib=m, parallelism=p)) is False
+
+
+def test_verify_never_says_ok_with_a_dead_record(svc, monkeypatch):
+    # Retire lands after every mint attempt: refresh cannot succeed, and the
+    # stored record is below the floor, so the answer must be 503 (retry), not ok.
+    import rpv.service.app as app_mod
+
+    rec = register(svc.client, "alice", "alice-password")  # creation 0
+    rotate(svc.client)  # epoch 1: refresh due
+    real = app_mod._protect
+
+    def hooked(*a, **k):
+        out = real(*a, **k)
+        svc.ks.rotate()
+        svc.ks.retire(svc.ks.snapshot().epoch)
+        return out
+
+    monkeypatch.setattr(app_mod, "_protect", hooked)
+    r = verify(svc.client, "alice", "alice-password", rec)
+    assert r.status_code == 503 and r.headers.get("Retry-After") == "1"
+
+
+def test_verify_ok_without_refresh_when_record_still_live(svc, monkeypatch):
+    # Refresh fails but nothing was retired: best-effort ok without a record.
+    import rpv.service.app as app_mod
+
+    rec = register(svc.client, "alice", "alice-password")
+    rotate(svc.client)
+
+    def boom(*a, **k):
+        raise RuntimeError("protect failed")
+
+    monkeypatch.setattr(app_mod, "_protect", boom)
+    r = verify(svc.client, "alice", "alice-password", rec)
+    assert r.status_code == 200 and r.json() == {"ok": True}
+
+
+def test_params_acceptable_rejects_non_params():
+    from rpv.service.envelope import params_acceptable
+
+    assert params_acceptable(None) is False

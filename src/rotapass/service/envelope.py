@@ -90,6 +90,8 @@ def encode_envelope(
 def params_acceptable(params: Argon2Params) -> bool:
     """True if Argon2 accepts ``params`` and they are within the service's
     cost caps (Argon2 itself requires memory >= 8 KiB per lane)."""
+    if not isinstance(params, Argon2Params):
+        return False
     m, t, p = params.memory_kib, params.time_cost, params.parallelism
     if any(type(v) is not int for v in (m, t, p)):
         return False
