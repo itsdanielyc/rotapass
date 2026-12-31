@@ -53,8 +53,10 @@ class VerifierScheme(Protocol):
     def verify(self, key: Any, uid: bytes, x: bytes, record: bytes) -> bool:
         """Return True iff record is a valid record for (uid, x) under key.
 
-        Never raises on malformed record, uid, x or key: such inputs
-        return False instead.
+        Never raises on malformed record, uid, x or key of ordinary types
+        (None, numbers, str, containers, wrong-length or tampered bytes):
+        such inputs return False instead. Exotic objects (e.g. a range whose
+        len() overflows) are outside this contract.
         """
 
     def header(self, record: bytes) -> bytes:
