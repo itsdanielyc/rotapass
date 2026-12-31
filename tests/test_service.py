@@ -1322,3 +1322,35 @@ def test_params_acceptable_rejects_non_params():
     from rpv.service.envelope import params_acceptable
 
     assert params_acceptable(None) is False
+
+
+def test_verify_limiter_busy_on_params_refresh_with_dead_record(tmp_path, monkeypatch, caplog):
+    # Params differ, the fresh-salt hash finds the limiter busy, and a retire
+    # landed during the first hash: clean 503, and no ERROR log.
+    import logging
+
+    from rpv.hashing import Argon2Params
+    import rpv.service.app as app_mod
+
+    old = make_service(tmp_path, name="s.bin", params=Argon2Params(1, 64, 1))
+    rec = register(old.client, "alice", "alice-password")  # creation 0
+    app = create_app(old.ks, api_token=API_TOKEN, admin_token=ADMIN_TOKEN,
+                     argon_params=Argon2Params(1, 128, 1))
+    client = TestClient(app, raise_server_exceptions=False)
+    real = app_mod.argon2id_hash
+    calls = {"n": 0}
+
+    def hooked(*a, **k):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            out = real(*a, **k)
+            old.ks.rotate()
+            old.ks.retire(1)
+            return out
+        raise app_mod.ApiError(503, "busy", headers={"Retry-After": "1"})
+
+    monkeypatch.setattr(app_mod, "argon2id_hash", hooked)
+    with caplog.at_level(logging.ERROR, logger=app_mod.logger.name):
+        r = verify(client, "alice", "alice-password", rec)
+    assert r.status_code == 503 and r.headers.get("Retry-After") == "1"
+    assert not [x for x in caplog.records if x.levelno >= logging.ERROR]
