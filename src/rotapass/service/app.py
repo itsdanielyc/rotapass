@@ -416,7 +416,8 @@ def create_app(
             snap, fresh_record = await mint(uid, fresh_x)
             refreshed = encode_envelope(snap.epoch, params, salt, fresh_record)
         except ApiError as exc:
-            if exc.status != 503:  # limiter busy or mint retries exhausted
+            # 503 = limiter busy or mint retries exhausted: expected, not an error.
+            if exc.status != 503:
                 logger.exception("could not build a refreshed record")
         except Exception:
             logger.exception("could not build a refreshed record")
