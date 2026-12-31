@@ -1,0 +1,22 @@
+[project]
+name = "rpv"
+version = "0.1.0"
+description = "Research prototypes: post-quantum rotatable password verifiers"
+authors = [
+    { name = "Daniel", email = "97357730+itsdanielyc@users.noreply.github.com" }
+]
+requires-python = ">=3.14"
+dependencies = [
+    "argon2-cffi>=25.1.0",
+    "cryptography>=51.0.1",
+    "numpy>=2.6.0",
+]
+
+[build-system]
+requires = ["uv_build>=0.12.21,<0.13.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
