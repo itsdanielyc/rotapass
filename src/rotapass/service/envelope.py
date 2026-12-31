@@ -91,6 +91,8 @@ def params_acceptable(params: Argon2Params) -> bool:
     """True if Argon2 accepts ``params`` and they are within the service's
     cost caps (Argon2 itself requires memory >= 8 KiB per lane)."""
     m, t, p = params.memory_kib, params.time_cost, params.parallelism
+    if any(type(v) is not int for v in (m, t, p)):
+        return False
     return (
         _MIN_M_KIB <= m <= _MAX_M_KIB
         and 1 <= t <= _MAX_T

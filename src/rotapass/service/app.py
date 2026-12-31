@@ -325,6 +325,17 @@ def create_app(
             }
         )
 
+    async def mint(uid: bytes, x: bytes) -> tuple[KeystoreSnapshot, bytes]:
+        """Create a fresh record at the latest epoch. Re-checks the retire
+        floor after minting, so a retire that lands meanwhile can never
+        make us return an already-retired record."""
+        for _ in range(3):
+            snap = keystore.snapshot()
+            record = await asyncio.to_thread(_protect, snap.key, uid, x)
+            if keystore.snapshot().min_creation_epoch <= snap.epoch:
+                return snap, record
+        raise ApiError(503, "key state is changing; retry", headers={"Retry-After": "1"})
+
     @_endpoint
     async def register(request: Request) -> JSONResponse:
         require_api(request)
@@ -333,10 +344,7 @@ def create_app(
         password = _field_bytes(data, "password", _MAX_PASSWORD_BYTES)
         salt = os.urandom(SALT_LEN)
         x = await _argon(password, salt, argon_params, limiter)
-        # Snapshot after hashing, so a rotate/retire during Argon2 cannot
-        # make us mint a record at an already-retired epoch.
-        snap = keystore.snapshot()
-        record = await asyncio.to_thread(_protect, snap.key, uid, x)
+        snap, record = await mint(uid, x)
         envelope = encode_envelope(snap.epoch, argon_params, salt, record)
         return JSONResponse({"record": envelope})
 
@@ -391,33 +399,29 @@ def create_app(
             ok = False
         if not ok:
             return JSONResponse({"ok": False})
-        if creation >= snapshot.epoch and env.params == argon_params:
+        # Decide on a refresh against the LATEST key state, so a rotate or
+        # retire that landed during Argon2 is respected.
+        latest = keystore.snapshot()
+        if creation >= latest.epoch and env.params == argon_params:
             return JSONResponse({"ok": True})
         # Refresh: move the record to the current epoch, and to the
         # configured Argon2 parameters (with a fresh salt) if they differ.
-        # Mint the refreshed record from the latest snapshot (not the one
-        # taken before Argon2), so a concurrent rotate/retire is respected.
-        snapshot = keystore.snapshot().key
         try:
             if env.params != argon_params:
                 try:
-                    fresh_salt = os.urandom(SALT_LEN)
-                    fresh_x = await _argon(password, fresh_salt, argon_params, limiter)
+                    salt = os.urandom(SALT_LEN)
+                    fresh_x = await _argon(password, salt, argon_params, limiter)
                 except ApiError as exc:
                     if exc.status == 503:
                         return JSONResponse({"ok": True})
                     raise
-                fresh_record = await asyncio.to_thread(_protect, snapshot, uid, fresh_x)
-                refreshed = encode_envelope(
-                    snapshot.epoch, argon_params, fresh_salt, fresh_record
-                )
+                params = argon_params
             else:
-                fresh_record = await asyncio.to_thread(_protect, snapshot, uid, x)
-                refreshed = encode_envelope(
-                    snapshot.epoch, env.params, env.salt, fresh_record
-                )
+                salt, params, fresh_x = env.salt, env.params, x
+            snap, fresh_record = await mint(uid, fresh_x)
+            refreshed = encode_envelope(snap.epoch, params, salt, fresh_record)
         except Exception:
-            logger.exception("failed to build refreshed record")
+            logger.warning("could not build a refreshed record; returning ok without one")
             return JSONResponse({"ok": True})
         return JSONResponse({"ok": True, "record": refreshed})
 
@@ -450,9 +454,13 @@ def create_app(
         require_api(request)
         data = await _read_json_object(request, _APPLY_BODY_LIMIT)
         records = _validate_envelope_entries(data.get("records"))
-        snap = keystore.snapshot()
-        updated, failed = await asyncio.to_thread(_rekey_envelopes, records, snap)
-        return JSONResponse({"records": updated, "failed": failed})
+        for _ in range(3):
+            snap = keystore.snapshot()
+            updated, failed = await asyncio.to_thread(_rekey_envelopes, records, snap)
+            # A retire that landed mid-batch could leave these below the floor.
+            if keystore.snapshot().min_creation_epoch <= snap.epoch:
+                return JSONResponse({"records": updated, "failed": failed})
+        raise ApiError(503, "key state is changing; retry", headers={"Retry-After": "1"})
 
     @_endpoint
     async def tokens(request: Request) -> JSONResponse:

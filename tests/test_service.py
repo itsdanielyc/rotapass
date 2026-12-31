@@ -1183,3 +1183,101 @@ def test_register_snapshot_taken_after_hashing(svc, monkeypatch):
     monkeypatch.setattr(app_mod, "argon2id_hash", real)
     assert decode_envelope(rec).epoch == 1
     assert verify(svc.client, "alice", "alice-password", rec).json() == {"ok": True}
+
+
+def _rotate_and_retire_once(svc):
+    state = {"done": False}
+
+    def fire():
+        if not state["done"]:
+            state["done"] = True
+            svc.ks.rotate()
+            svc.ks.retire(svc.ks.snapshot().epoch)
+
+    return fire
+
+
+def _hook_argon(monkeypatch, call_index, action):
+    import rpv.service.app as app_mod
+
+    real = app_mod.argon2id_hash
+    calls = {"n": 0}
+
+    def hooked(*a, **k):
+        out = real(*a, **k)
+        calls["n"] += 1
+        if calls["n"] == call_index:
+            action()
+        return out
+
+    monkeypatch.setattr(app_mod, "argon2id_hash", hooked)
+
+
+def test_params_refresh_respects_retire_during_fresh_hash(tmp_path, monkeypatch):
+    from rpv.hashing import Argon2Params
+
+    old = make_service(tmp_path, name="s.bin", params=Argon2Params(1, 64, 1))
+    rec = register(old.client, "alice", "alice-password")
+    new = SimpleNamespace(ks=old.ks)
+    app = create_app(old.ks, api_token=API_TOKEN, admin_token=ADMIN_TOKEN,
+                     argon_params=Argon2Params(1, 128, 1))
+    new.client = TestClient(app, raise_server_exceptions=False)
+    _hook_argon(monkeypatch, 2, _rotate_and_retire_once(new))  # the fresh-salt hash
+    body = verify(new.client, "alice", "alice-password", rec).json()
+    assert body["ok"] is True and decode_envelope(body["record"]).epoch == 1
+    assert verify(new.client, "alice", "alice-password", body["record"]).json()["ok"] is True
+
+
+def test_verify_refreshes_when_retire_lands_during_hash(svc, monkeypatch):
+    rec = register(svc.client, "alice", "alice-password")  # current epoch: no refresh due
+    _hook_argon(monkeypatch, 1, _rotate_and_retire_once(svc))
+    body = verify(svc.client, "alice", "alice-password", rec).json()
+    assert body["ok"] is True and "record" in body
+    assert verify(svc.client, "alice", "alice-password", body["record"]).json() == {"ok": True}
+
+
+def test_mint_retries_when_retire_lands_during_protect(svc, monkeypatch):
+    import rpv.service.app as app_mod
+
+    real = app_mod._protect
+    fire = _rotate_and_retire_once(svc)
+
+    def hooked(*a, **k):
+        out = real(*a, **k)
+        fire()
+        return out
+
+    monkeypatch.setattr(app_mod, "_protect", hooked)
+    rec = register(svc.client, "alice", "alice-password")
+    assert decode_envelope(rec).epoch == 1
+    assert verify(svc.client, "alice", "alice-password", rec).json() == {"ok": True}
+
+
+def test_rekey_batch_redone_when_retire_lands_mid_batch(svc, monkeypatch):
+    import rpv.service.app as app_mod
+
+    recs = [register(svc.client, u, "pw-" + u) for u in ("a", "b")]
+    rotate(svc.client)  # epoch 1
+    real = app_mod._rekey_envelopes
+    fire = _rotate_and_retire_once(svc)  # -> epoch 2, floor 2
+
+    def hooked(*a, **k):
+        out = real(*a, **k)
+        fire()
+        return out
+
+    monkeypatch.setattr(app_mod, "_rekey_envelopes", hooked)
+    body = rekey(svc.client, recs)
+    # The retire (floor 2) landed before these creation-0 records were
+    # rekeyed, so they are retired: they must come back as failed, never as
+    # "rekeyed" records below the floor that would silently fail to verify.
+    assert body == {"records": recs, "failed": [0, 1]}
+
+
+@pytest.mark.parametrize("bad", [(1, 64.0, 1), (1.0, 64, 1), (1, 64, True), ("1", 64, 1)])
+def test_params_acceptable_requires_ints(bad):
+    from rpv.hashing import Argon2Params
+    from rpv.service.envelope import params_acceptable
+
+    t, m, p = bad
+    assert params_acceptable(Argon2Params(time_cost=t, memory_kib=m, parallelism=p)) is False
