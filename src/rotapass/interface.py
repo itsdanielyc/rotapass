@@ -51,7 +51,11 @@ class VerifierScheme(Protocol):
         """Create a stored record for user uid whose Argon2id output is x."""
 
     def verify(self, key: Any, uid: bytes, x: bytes, record: bytes) -> bool:
-        """Return True iff record is a valid record for (uid, x) under key."""
+        """Return True iff record is a valid record for (uid, x) under key.
+
+        Never raises on malformed record, uid, x or key: such inputs
+        return False instead.
+        """
 
     def header(self, record: bytes) -> bytes:
         """What the KH needs from a record to make its token (b"" if nothing)."""
