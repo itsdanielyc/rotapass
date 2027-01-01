@@ -11,8 +11,10 @@ does not reveal the new one. Any language can call it over HTTP.
 
 > **Unaudited cryptography.** ModuleRCV is a new construction, designed and
 > reviewed by AI agents, not by independent human cryptographers. Its
-> security level is an estimate by analogy with ML-DSA (no lattice-estimator
-> run), and the Python code makes no constant-time guarantees. Underneath the
+> security level has been measured with the standard lattice estimator
+> (full classical ≈177 bits for the record/token cases, ≈140 for Kyber512; see
+> [docs/keyholder.md](docs/keyholder.md)), and the Python code makes no
+> constant-time guarantees. Underneath the
 > ModuleRCV layer every record is an ordinary Argon2id hash, so the fallback
 > if the new layer fails is the usual salted Argon2id protection. Read
 > [docs/keyholder.md](docs/keyholder.md) for what is and is not protected.

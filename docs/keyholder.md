@@ -9,10 +9,12 @@ calls the service to register and to log in.
 
 > **Plain statement:** ModuleRCV is unaudited research cryptography. The
 > Argon2id around it is standard and well reviewed; the rotatable-verifier
-> core is a research prototype and has **not** been audited, formally
-> verified, or run through a lattice estimator. Do not deploy this for
-> real user accounts without an independent security review. This
-> document describes what the code does, not a security guarantee.
+> core is a research prototype and has **not** been audited or formally
+> verified. Its parameters have been measured with the standard lattice
+> estimator (see "Lattice-estimator security level" below); that measurement
+> is not an audit. Do not deploy this for real user accounts without an
+> independent security review. This document describes what the code does,
+> not a security guarantee.
 
 ## How it fits together
 
@@ -222,6 +224,40 @@ and the old epochs retired (see "Rotating keys").
   the timing — but envelope parameters and verification chain length
   are visible in timing by construction, so do not rely on timing
   indistinguishability beyond that.)
+
+### Lattice-estimator security level (measured)
+
+Measured with [malb/lattice-estimator](https://github.com/malb/lattice-estimator)
+(pinned by digest/commit in `.github/workflows/lattice-estimate.yml`, which
+reruns weekly; `scripts/lattice_estimate.py` reproduces it). Assumptions,
+plainly: Module-LWE flattened to plain LWE (the standard treatment), `a`
+modelled as uniform, classical rop cost model. "Rough" is the estimator's
+rough model, "full" its default cost/shape models; cheapest attack shown.
+
+| Case | Rough | Full |
+| --- | --- | --- |
+| Stored record, 1 record (m=256) | 278.6 (usvp) | 290.7 (bdd) |
+| Records sharing a secret, m=1280 (≥ 5 records) | 152.4 (dual_hybrid) | 177.4 (dual_hybrid) |
+| Rotation token given the old secret (m=3840) | 152.4 (dual_hybrid) | 177.4 (dual_hybrid) |
+| k=4 sensitivity, not deployed (m=3072) | 114.9 (dual_hybrid) | 141.0 (dual_hybrid) |
+| Kyber512 (reference) | 115.5 | 139.7 (dual_hybrid) |
+
+All figures are log₂ classical rop. The binding cases are many records under
+one secret and a token with the old secret known, both ≈177 bits full at the
+sample counts above — above Kyber512's ≈140. (Rotated records carry much
+larger error, σ≈3970 per rotation, and are harder still; they are not the
+binding case.)
+
+Quantum: core-SVP heuristic only (0.265·β): ≈137 bits vs ≈102.6 for
+Kyber512. That is a derived heuristic, not estimator output.
+
+Algebraic attacks (Arora-GB) are infinite at these finite sample counts;
+they appear only in the unlimited-sample limit (≈2^89), which would need
+≈2^45 samples — on the order of 10^11 records — and are not realistic here.
+
+Still unaudited by humans: the estimator measures the flattened plain-LWE
+problem, not ModuleRCV's construction, its determinism, or this
+implementation.
 
 ## Configuration summary
 

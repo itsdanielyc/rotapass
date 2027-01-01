@@ -1,0 +1,37 @@
+name: Lattice estimate
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "src/rotapass/crypto/**"
+      - "scripts/lattice_estimate.py"
+      - "tests/test_lattice_estimate.py"
+      - ".github/workflows/lattice-estimate.yml"
+  schedule:
+    - cron: "23 6 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  lattice-estimate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    container:
+      image: sagemath/sagemath:10.10@sha256:310dfe23fc786f3a5a06a7b0387c60201ec79b32c0db941b7624505ee5edb565
+      options: --user root
+    steps:
+      - name: Install git (actions/checkout needs it in this container)
+        run: command -v git >/dev/null || { apt-get update && apt-get install -y git; }
+      - uses: actions/checkout@v4
+      - name: Check out lattice-estimator at pinned commit
+        uses: actions/checkout@v4
+        with:
+          repository: malb/lattice-estimator
+          ref: 6876cd014402e136663b93143283fae37c455ff7
+          path: lattice-estimator
+      - name: Run lattice estimates
+        env:
+          PYTHONPATH: ${{ github.workspace }}/lattice-estimator:${{ github.workspace }}/src
+        run: sage -python scripts/lattice_estimate.py --min-bits 128
