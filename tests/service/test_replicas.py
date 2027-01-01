@@ -5,8 +5,10 @@ state file on each request and never write it."""
 from __future__ import annotations
 
 import base64
+import hashlib
 import os
 import threading
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -27,24 +29,40 @@ from ..conftest import (
     API_TOKEN,
     register,
     rekey,
+    retire,
     rotate,
     verify,
 )
 
 
-def _make_pair(tmp_path):
+class _FakeClock:
+    """Controllable monotonic clock for replica check-interval tests."""
+
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+    def advance(self, seconds):
+        self.now += seconds
+
+
+def _make_pair(tmp_path, *, clock=None):
     """A primary app and a replica app on the same state file."""
     master = generate_master_key()
     state = tmp_path / "state.bin"
     primary_ks = Keystore.create(state, master)
     primary_app = create_app(primary_ks, api_token=API_TOKEN, admin_token=ADMIN_TOKEN, argon_params=TEST_ONLY)
     replica_ks = Keystore.load(state, master)
+    extra = {"clock": clock} if clock is not None else {}
     replica_app = create_app(
         replica_ks,
         api_token=API_TOKEN,
         admin_token=ADMIN_TOKEN,
         argon_params=TEST_ONLY,
         replica=True,
+        **extra,
     )
     return SimpleNamespace(
         master=master,
@@ -285,3 +303,183 @@ def test_in_flight_request_during_replica_reload_does_not_crash(tmp_path, monkey
     assert r.status_code == 200 and r.json()["ok"] is True
     # And the replica keeps serving at the new epoch afterwards.
     assert pair.replica.get("/v1/health").json()["epoch"] == 1
+
+
+def _stat_tuple(path):
+    st = os.stat(path)
+    return (st.st_mtime_ns, st.st_size, st.st_ino)
+
+
+def test_retire_with_identical_stat_tuple_picked_up_after_check_interval(tmp_path, monkeypatch):
+    clock = _FakeClock()
+    pair = _make_pair(tmp_path, clock=clock)
+    record = register(pair.primary, "alice", "alice-password")  # creation epoch 0
+    rotate(pair.primary)  # epoch 1, floor 0
+    assert pair.replica.get("/v1/health").json()["min_creation_epoch"] == 0
+    forced = _stat_tuple(pair.state)
+
+    # Retire on the primary: same file size (single-digit seq/floor), then
+    # make os.stat report the pre-retire tuple for the state file, as a
+    # coarse-mtime filesystem or an mtime-preserving copy would.
+    assert retire(pair.primary, 1).status_code == 200
+    assert pair.state.stat().st_size == forced[1]
+    real_stat = os.stat
+
+    def fake_stat(path, *args, **kwargs):
+        if str(path) == str(pair.state):
+            return SimpleNamespace(st_mtime_ns=forced[0], st_size=forced[1], st_ino=forced[2])
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", fake_stat)
+    # Past the replica check interval (default 1.0s on the fake clock), the
+    # periodic content hash must notice despite the identical stat tuple.
+    clock.advance(1.01)
+    body = pair.replica.get("/v1/health").json()
+    assert body["min_creation_epoch"] == 1 and body["state"] == "current"
+    # And the retired record is no longer accepted.
+    assert verify(pair.replica, "alice", "alice-password", record).json() == {"ok": False}
+
+
+def _deny_state_open(monkeypatch, state, *, times=None):
+    """Make Path.open(state) raise PermissionError; `times` limits how many
+    opens are denied (None = all, until monkeypatch is undone)."""
+    real_open = Path.open
+    calls = {"n": 0}
+
+    def fake_open(self, *args, **kwargs):
+        if str(self) == str(state) and (times is None or calls["n"] < times):
+            calls["n"] += 1
+            raise PermissionError(13, "Permission denied", str(state))
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", fake_open)
+    return calls
+
+
+def test_transient_read_oserror_retried_next_request(tmp_path, monkeypatch):
+    pair = _make_pair(tmp_path)
+    rotate(pair.primary)  # epoch 1 on disk; replica still at 0
+    with monkeypatch.context() as m:
+        _deny_state_open(m, pair.state, times=1)  # first read attempt fails
+        body = pair.replica.get("/v1/health").json()
+        assert body["state"] == "stale" and body["epoch"] == 0
+    # The transient failure was not memoized: the next request reads fine.
+    body = pair.replica.get("/v1/health").json()
+    assert body["epoch"] == 1 and body["state"] == "current" and "error" not in body
+
+
+def test_permission_failure_fixed_without_stat_change_recovers(tmp_path, monkeypatch):
+    pair = _make_pair(tmp_path)
+    rotate(pair.primary)
+    stat_at_failure = _stat_tuple(pair.state)
+    with monkeypatch.context() as m:
+        _deny_state_open(m, pair.state)  # sustained Permission denied (ACL-style)
+        body = pair.replica.get("/v1/health").json()
+        assert body["state"] == "stale" and body["epoch"] == 0
+    # ACL fixed; the file itself (and its stat tuple) untouched meanwhile.
+    assert _stat_tuple(pair.state) == stat_at_failure
+    body = pair.replica.get("/v1/health").json()
+    assert body["epoch"] == 1 and body["state"] == "current"
+
+
+def test_swap_between_read_and_load_not_remembered_under_wrong_stat(tmp_path, monkeypatch):
+    pair = _make_pair(tmp_path)
+    rotate(pair.primary)  # epoch 1
+    epoch1_bytes = pair.state.read_bytes()
+    rotate(pair.primary)  # epoch 2
+    epoch2_bytes = pair.state.read_bytes()
+    pair.state.write_bytes(epoch1_bytes)  # disk: epoch 1 file before the request
+
+    real_load_bytes = Keystore.load_bytes
+
+    def swapping_load_bytes(cls, path, master, data):
+        # The file is swapped to epoch 2 between the replica's read/hash
+        # and its decrypt, but decrypt must use the bytes it hashed.
+        pair.state.write_bytes(epoch2_bytes)
+        return real_load_bytes(path, master, data)
+
+    monkeypatch.setattr(Keystore, "load_bytes", classmethod(swapping_load_bytes))
+    body = pair.replica.get("/v1/health").json()
+    assert body["epoch"] == 1 and body["state"] == "current"
+    assert pair.replica_ks._content_hash == hashlib.sha256(epoch1_bytes).hexdigest()
+    # The next request notices the swap (stored hash/stat are epoch 1's).
+    monkeypatch.undo()
+    body = pair.replica.get("/v1/health").json()
+    assert body["epoch"] == 2 and body["state"] == "current"
+
+
+def test_same_corrupt_bytes_decrypted_once_new_bytes_tried(tmp_path, monkeypatch):
+    clock = _FakeClock()
+    pair = _make_pair(tmp_path, clock=clock)
+    calls = {"n": 0}
+    real_decrypt = Keystore._decrypt
+
+    def counting(data, master):
+        calls["n"] += 1
+        return real_decrypt(data, master)
+
+    monkeypatch.setattr(Keystore, "_decrypt", staticmethod(counting))
+    pair.state.write_bytes(b"corrupt-bytes-one!")
+    assert pair.replica.get("/v1/health").json()["state"] == "stale"
+    assert calls["n"] == 1
+    assert pair.replica.get("/v1/health").json()["state"] == "stale"
+    assert pair.replica.get("/v1/health").json()["state"] == "stale"
+    assert calls["n"] == 1  # same bad bytes: memoized by content hash
+
+    # New bad bytes with the *same* stat tuple (same size/inode, mtime
+    # restored): tried after the check interval, by content hash.
+    before = pair.state.stat()
+    pair.state.write_bytes(b"corrupt-bytes-two!")
+    os.utime(pair.state, ns=(before.st_atime_ns, before.st_mtime_ns))
+    clock.advance(1.01)
+    assert pair.replica.get("/v1/health").json()["state"] == "stale"
+    assert calls["n"] == 2
+
+
+def test_stale_error_has_no_filesystem_path(tmp_path, monkeypatch):
+    pair = _make_pair(tmp_path)
+    rotate(pair.primary)
+    with monkeypatch.context() as m:
+        _deny_state_open(m, pair.state)
+        body = pair.replica.get("/v1/health").json()
+    assert body["state"] == "stale"
+    assert str(pair.state) not in body["error"]
+    assert str(tmp_path) not in body["error"]
+
+
+def test_enable_replica_after_create_app_still_refreshes(tmp_path):
+    master = generate_master_key()
+    state = tmp_path / "state.bin"
+    primary_ks = Keystore.create(state, master)
+    primary = TestClient(
+        create_app(primary_ks, api_token=API_TOKEN, admin_token=ADMIN_TOKEN, argon_params=TEST_ONLY),
+        raise_server_exceptions=False,
+    )
+    replica_ks = Keystore.load(state, master)
+    app = create_app(
+        replica_ks, api_token=API_TOKEN, admin_token=ADMIN_TOKEN, argon_params=TEST_ONLY, replica=False
+    )
+    replica = TestClient(app, raise_server_exceptions=False)
+    assert replica.get("/v1/health").json()["role"] == "primary"
+
+    replica_ks.enable_replica()  # enabled after app creation
+    rotate(primary)
+    body = replica.get("/v1/health").json()
+    assert body["role"] == "replica" and body["epoch"] == 1 and body["state"] == "current"
+    assert replica.post("/v1/rotate", json={}, headers=ADMIN_HEADERS).status_code == 409
+
+
+def test_cli_replica_check_seconds_minimum(tmp_path, monkeypatch):
+    master = generate_master_key()
+    state = tmp_path / "state.bin"
+    Keystore.create(state, master)
+    monkeypatch.setenv("ROTAPASS_MASTER_KEY", base64.b64encode(master).decode())
+    monkeypatch.setenv("ROTAPASS_API_TOKEN", API_TOKEN)
+    monkeypatch.setenv("ROTAPASS_ADMIN_TOKEN", ADMIN_TOKEN)
+    captured = {}
+    monkeypatch.setattr(uvicorn, "run", lambda app, **k: captured.setdefault("app", app))
+    # Below the 0.1s minimum: argparse refuses before serving.
+    with pytest.raises(SystemExit):
+        cli_main(["serve", "--replica", "--replica-check-seconds", "0.05", "--state", str(state)])
+    assert cli_main(["serve", "--replica", "--replica-check-seconds", "0.5", "--state", str(state)]) == 0
+    assert "app" in captured

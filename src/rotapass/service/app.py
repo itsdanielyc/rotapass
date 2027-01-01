@@ -367,17 +367,20 @@ def _endpoint(fn: _Handler) -> _Handler:
 
 class _ReplicaRefreshMiddleware:
     """Before each HTTP request, let a replica keystore reload the state
-    file if the primary changed it.  The check (one ``os.stat``, plus a
-    reload only when the file changed) runs in a thread, so concurrent
-    requests are not blocked behind a reload: they use the current
-    snapshot.  ``refresh_from_disk`` never raises."""
+    file if the primary changed it.  Installed unconditionally (a no-op
+    for a primary), so enabling replica mode on the keystore after
+    ``create_app`` still refreshes — the app and the keystore cannot
+    disagree about the role.  The check (one ``os.stat``, a read+hash
+    only when the stat moved or the check interval elapsed) runs in a
+    thread, so concurrent requests are not blocked behind a reload:
+    they use the current snapshot.  ``refresh_from_disk`` never raises."""
 
     def __init__(self, app: Any, keystore: Keystore) -> None:
         self._app = app
         self._keystore = keystore
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
-        if scope.get("type") == "http":
+        if scope.get("type") == "http" and self._keystore.is_replica:
             await asyncio.to_thread(self._keystore.refresh_from_disk)
         await self._app(scope, receive, send)
 
@@ -396,6 +399,7 @@ def create_app(
     clock: Callable[[], float] = time.monotonic,
     limiter_max_entries: int = 100_000,
     replica: bool = False,
+    replica_check_seconds: float = 1.0,
 ) -> Starlette:
     for name, token in (("api token", api_token), ("admin token", admin_token)):
         if not isinstance(token, str) or len(token) < _MIN_TOKEN_CHARS:
@@ -416,7 +420,9 @@ def create_app(
         max_entries=limiter_max_entries,
     )
     if replica:
-        keystore.enable_replica()
+        # The app clock drives both the login limiter and the replica's
+        # periodic content-hash check.
+        keystore.enable_replica(check_seconds=replica_check_seconds, clock=clock)
 
     def require_api(request: Request) -> None:
         if not _token_matches(_presented_token(request), api_token):
@@ -438,20 +444,21 @@ def create_app(
 
     @_endpoint
     async def health(request: Request) -> JSONResponse:
+        # One snapshot object: role, state, epoch, floor and error can
+        # never be paired across a reload.
         snap = keystore.snapshot()
         body: dict[str, Any] = {
             "status": "ok",
             "epoch": snap.epoch,
             "min_creation_epoch": snap.min_creation_epoch,
-            "role": "replica" if keystore.is_replica else "primary",
+            "role": "replica" if snap.is_replica else "primary",
         }
-        if keystore.is_replica:
+        if snap.is_replica:
             # A stale replica still answers 200 (with its last good epoch)
             # so load balancers can decide; operators should alert on it.
-            error = keystore.replica_error
-            body["state"] = "stale" if error else "current"
-            if error:
-                body["error"] = error
+            body["state"] = "stale" if snap.replica_error else "current"
+            if snap.replica_error:
+                body["error"] = snap.replica_error
         return JSONResponse(body)
 
     async def mint(
@@ -714,9 +721,7 @@ def create_app(
             405: _json_http_error,
             StarletteHTTPException: _json_http_error,
         },
-        middleware=(
-            [Middleware(_ReplicaRefreshMiddleware, keystore=keystore)] if keystore.is_replica else []
-        ),
+        middleware=[Middleware(_ReplicaRefreshMiddleware, keystore=keystore)],
     )
     app.state.keystore = keystore
     app.state.argon_params = argon_params

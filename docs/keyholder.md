@@ -367,19 +367,29 @@ they refuse while the primary runs but are allowed while only replicas
 run; replicas pick up their result just like a primary's.
 
 Before each request a replica stats the state file (mtime, size, inode
-where available — one stat) and, if it differs from what it last
-loaded, reloads and validates it and swaps in the new snapshot and log
-head. Because the primary replaces the file atomically, a replica sees
-either the complete old file or the complete new one.
+where available — one stat, the fast path). When that stat differs
+from the last read it hashed, it reads the file once, hashes those
+bytes (SHA-256) and decrypts *the same bytes*, then swaps in the new
+snapshot and log head if they validate. Because a stat tuple alone can
+miss a change — a same-size retire on a filesystem with coarse mtime
+resolution, a reused/zero inode, an mtime-preserving copy — the replica
+also re-reads and re-hashes the file at least once every
+`--replica-check-seconds` (default 1.0, minimum 0.1). Because the
+primary replaces the file atomically, a replica sees either the
+complete old file or the complete new one, and the hash and stat it
+stores are those of the one read it loaded from.
 
-**Consistency, plainly:** after a rotate on the primary, a replica
-serves the new epoch from its next request (it checks the file on every
-request). A request already in flight on a replica during the switch
-may return a record at the old epoch — that record is still valid and
-will be refreshed at the next login. So in the runbook: after `rotate`,
-wait until every replica's `/v1/health` shows the new epoch before the
-rekey pass, and after `retire` confirm every replica's health shows
-the new floor.
+**The freshness bound, plainly:** a replica notices a change within
+one request after the file's stat changes, and within
+`--replica-check-seconds` in any case. On a network filesystem whose
+client caches file contents (for example NFS without close-to-open
+consistency), the bound is that cache's lifetime instead. A request
+already in flight on a replica during a switch may return a record at
+the old epoch — that record is still valid and will be refreshed at the
+next login. So the runbook rule stands: after `rotate`, wait until
+every replica's `/v1/health` shows the new epoch before the rekey pass,
+and after `retire` confirm every replica's health shows the new floor
+— do not rely on the check interval alone.
 
 A replica never moves backwards. If a reload fails (corrupt file,
 wrong master key, partial copy) or the file's epoch or floor is lower
@@ -387,13 +397,21 @@ than the one it is serving — the restored-old-backup mistake — it
 keeps serving its last good snapshot and `/v1/health` stays `200` but
 reports `"state": "stale"` with a short `"error"` reason (a healthy
 replica reports `"state": "current"`; every process also reports its
-`"role"`). Alert on `stale`: load balancers get a `200` either way and
-must decide what to do with a stale copy. One case is expected:
+`"role"`). Alert on `stale`, and take a stale replica out of rotation:
+it keeps serving its last good snapshot, including accepting logins
+the primary may already have retired. Load balancers get a `200`
+either way and must decide what to do with a stale copy. One case is
+expected:
 `change-master-key` requires replicas to be restarted with the new
 key — stop the replicas, or restart them with the new key right after
 the change. A replica left on the old key cannot decrypt the new file,
 so it keeps serving the old snapshot and reports `stale` until it is
 restarted.
+
+A replica trusts any file that decrypts under the master key and whose
+epoch/floor are not lower than its own — including a same-epoch file
+carrying a different secret — so the shared volume and the master key
+remain the whole trust boundary.
 
 Login-attempt limits are per process (see above), so with *N* copies
 the effective limit is *N* times the configured one; use sticky
@@ -606,7 +624,8 @@ implementation.
 - `serve --replica` — run as a read-only replica sharing the primary's
   state file: no state lock, rotate/retire refused with `409`, state
   reloaded whenever the primary changes it (see "Running more than one
-  copy").
+  copy"). `--replica-check-seconds` (default 1.0, minimum 0.1) bounds
+  how long a change whose stat tuple does not move can go unnoticed.
 - Login attempt limits: `serve --login-failures N` /
   `ROTAPASS_LOGIN_FAILURES` (default 10; 0 disables),
   `--login-refill-seconds N` / `ROTAPASS_LOGIN_REFILL_SECONDS`

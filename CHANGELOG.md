@@ -23,7 +23,10 @@ change the stored record format.
 - Read-only replicas (`rotapass serve --replica`): any number of replica
   processes can share the primary's state file (no state lock, no
   writes). Each request stats the file and reloads it when the primary
-  changed it, so rotations and retires are picked up automatically;
+  changed it, re-reading and hashing it at least once per
+  `--replica-check-seconds` (default 1.0) so same-size changes whose
+  stat does not move are still noticed; rotations and retires are
+  picked up automatically;
   rotate/retire on a replica answer `409 {"error": "read-only replica"}`.
   A replica that cannot reload (corrupt file, wrong master key) or that
   would move epoch/floor backwards keeps its last good snapshot and

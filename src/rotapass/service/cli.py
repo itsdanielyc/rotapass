@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import base64
 import logging
+import math
 import os
 import sys
 from contextlib import ExitStack
@@ -58,6 +59,16 @@ def _positive_int(text: str) -> int:
         raise argparse.ArgumentTypeError(f"invalid integer value: {text!r}") from None
     if value <= 0:
         raise argparse.ArgumentTypeError("value must be positive")
+    return value
+
+
+def _replica_check_seconds(text: str) -> float:
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid number value: {text!r}") from None
+    if not math.isfinite(value) or value < 0.1:
+        raise argparse.ArgumentTypeError("value must be at least 0.1")
     return value
 
 
@@ -126,6 +137,16 @@ def main(argv: list[str] | None = None) -> int:
         help=(
             "run as a read-only replica: take no state lock, refuse rotate/retire, "
             "and reload the state file whenever the primary changes it"
+        ),
+    )
+    p_serve.add_argument(
+        "--replica-check-seconds",
+        type=_replica_check_seconds,
+        default=1.0,
+        help=(
+            "replica only: re-read and hash the state file at least this often "
+            "(seconds, minimum 0.1, default 1.0), catching changes whose stat "
+            "tuple does not move"
         ),
     )
     p_serve.add_argument(
@@ -279,6 +300,7 @@ def main(argv: list[str] | None = None) -> int:
                     client_attempts=limit_kwargs["client_attempts"],
                     client_refill_seconds=limit_kwargs["client_refill_seconds"],
                     replica=args.replica,
+                    replica_check_seconds=args.replica_check_seconds,
                 )
                 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
                 import uvicorn

@@ -52,9 +52,12 @@ when the replica has loaded the primary's latest state file, `stale`
 when its last reload failed (corrupt/unreadable file, wrong master
 key, or a state that would move epoch/floor backwards), with a short
 `"error"` reason; a stale replica keeps serving its last good snapshot
-and health stays `200`, so alert on `"state": "stale"` and let the load
-balancer decide. See [keyholder.md](keyholder.md) ("Running more than
-one copy").
+and health stays `200`, so alert on `"state": "stale"`, take a stale
+replica out of rotation (it may accept logins the primary has since
+retired), and let the load balancer decide. `"current"` means as of the
+replica's last check: within one request after the state file's stat
+changes, and within `--replica-check-seconds` (default 1.0) in any
+case. See [keyholder.md](keyholder.md) ("Running more than one copy").
 
 ### `POST /v1/register`
 

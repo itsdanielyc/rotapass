@@ -20,8 +20,9 @@ during rotation.  ``serve`` and the offline mutating commands hold an
 interprocess lock on ``<state>.lock`` (see :class:`StateFileLock`) so
 two processes cannot write the same state file.  A ``serve --replica``
 process instead takes no lock and writes nothing: it stats the state
-file per request and reloads it when the primary has changed it (see
-:meth:`Keystore.refresh_from_disk`).
+file per request, re-reads and hashes it when the stat moves or at
+least once per ``--replica-check-seconds``, and reloads it when the
+primary has changed it (see :meth:`Keystore.refresh_from_disk`).
 
 Writes are atomic: write a temp file in the same directory, fsync,
 ``os.replace``, fsync the directory where the platform allows it.
@@ -34,6 +35,7 @@ import binascii
 import hashlib
 import json
 import logging
+import math
 import os
 import shlex
 import shutil
@@ -41,9 +43,10 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unicodedata
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -112,10 +115,15 @@ class KeystoreSnapshot:
     """One immutable view of the live state: current key (hence epoch
     and public tokens) plus the retirement floor.  The keystore swaps
     this object in a single assignment on rotate/retire, so a reader
-    holding one snapshot sees a consistent tuple throughout."""
+    holding one snapshot sees a consistent tuple throughout.  On a
+    replica the same assignment also carries ``is_replica`` /
+    ``replica_error``, so health reads role, state, epoch, floor and
+    error from one consistent object."""
 
     key: MRCVKey
     min_creation_epoch: int = 0
+    is_replica: bool = False
+    replica_error: str | None = None
 
     @property
     def epoch(self) -> int:
@@ -356,6 +364,10 @@ def load_new_master_key_from_env(
     )
 
 
+def _fingerprint_of_stat(st: os.stat_result) -> tuple[int, int, int]:
+    return (st.st_mtime_ns, st.st_size, int(getattr(st, "st_ino", 0) or 0))
+
+
 def _state_fingerprint(path: Path) -> tuple[int, int, int] | None:
     """``(st_mtime_ns, st_size, st_ino)`` for ``path``, or None if it cannot
     be stat'ed.  One ``os.stat``; ``st_ino`` may be 0 on some Windows
@@ -364,7 +376,24 @@ def _state_fingerprint(path: Path) -> tuple[int, int, int] | None:
         st = os.stat(path)
     except OSError:
         return None
-    return (st.st_mtime_ns, st.st_size, int(getattr(st, "st_ino", 0) or 0))
+    return _fingerprint_of_stat(st)
+
+
+def _read_state_bytes(path: Path) -> tuple[bytes, tuple[int, int, int] | None]:
+    """Read the state file once; return ``(bytes, stat of the opened file)``.
+
+    The fingerprint comes from ``os.fstat`` on the open handle, so the
+    bytes, their hash and the stored stat always describe the same file
+    version even if the path is swapped (atomically replaced) between
+    the read and the decrypt.  Raises ``OSError`` (e.g. Permission
+    denied while a primary replaces the file on Windows)."""
+    with path.open("rb") as f:
+        try:
+            fingerprint: tuple[int, int, int] | None = _fingerprint_of_stat(os.fstat(f.fileno()))
+        except OSError:
+            fingerprint = None
+        data = f.read()
+    return data, fingerprint
 
 
 def _b64(raw: bytes) -> str:
@@ -482,13 +511,21 @@ class Keystore:
         self._lock = threading.Lock()
         # Read-only replica mode (see enable_replica): this process never
         # holds the state lock and never writes; refresh_from_disk()
-        # reloads the file the primary maintains.  _file_fingerprint is
-        # the stat tuple of the last successfully loaded state file.
+        # reloads the file the primary maintains.  _content_hash is the
+        # SHA-256 of the bytes behind the current good snapshot and
+        # _state_stat the stat of the last read whose bytes were hashed
+        # (good or content-failed); _failed_hash memoizes content
+        # failures by that hash.  The health-visible error lives in the
+        # snapshot itself (see KeystoreSnapshot).
         self._replica = False
         self._replica_lock = threading.Lock()
-        self._file_fingerprint: tuple[int, int, int] | None = None
-        self._failed_fingerprint: tuple[int, int, int] | None = None
-        self._replica_error: str | None = None
+        self._content_hash: str | None = None
+        self._failed_hash: str | None = None
+        self._state_stat: tuple[int, int, int] | None = None
+        self._read_error_pending = False
+        self._replica_check_seconds = 1.0
+        self._clock: Callable[[], float] = time.monotonic
+        self._last_hash_check = 0.0
         self._logged_replica_error: str | None = None
 
     @staticmethod
@@ -558,17 +595,38 @@ class Keystore:
         ks._log_seq = int(lines[-1]["seq"])
         ks._log_mac = str(lines[-1]["mac"])
         ks._append_planned(lines)
+        try:
+            data, fingerprint = _read_state_bytes(path)
+            ks._content_hash = hashlib.sha256(data).hexdigest()
+            ks._state_stat = fingerprint
+        except OSError:
+            pass  # a later replica refresh syncs hash/stat from the file
         return ks
 
     @classmethod
     def load(cls, path: Path, master_key: bytes) -> Keystore:
         path = Path(path)
         try:
-            data = path.read_bytes()
+            data, fingerprint = _read_state_bytes(path)
         except OSError as exc:
             raise KeystoreError(f"cannot read state file {path}: {exc.strerror or exc}") from exc
+        ks = cls.load_bytes(path, master_key, data)
+        ks._state_stat = fingerprint
+        return ks
+
+    @classmethod
+    def load_bytes(cls, path: Path, master_key: bytes, data: bytes) -> Keystore:
+        """Build a keystore from state-file ``data`` already read by the caller.
+
+        Used by replica refresh so the bytes that are hashed and the
+        bytes that are decrypted are the same snapshot, even if the
+        file at ``path`` is replaced in between.  The instance records
+        the SHA-256 of ``data`` as its content hash."""
+        path = Path(path)
         epoch, s, tokens, min_creation_epoch, log_seq, log_mac = cls._decrypt(data, master_key)
-        return cls(path, master_key, epoch, s, tokens, min_creation_epoch, log_seq, log_mac)
+        ks = cls(path, master_key, epoch, s, tokens, min_creation_epoch, log_seq, log_mac)
+        ks._content_hash = hashlib.sha256(data).hexdigest()
+        return ks
 
     @staticmethod
     def _decrypt(data: bytes, master_key: bytes) -> tuple[int, bytes, tuple[bytes, ...], int, int, str]:
@@ -691,15 +749,21 @@ class Keystore:
     #
     # A replica shares the state file with the one primary process (which
     # holds the state lock and performs every write) but takes no lock and
-    # writes nothing.  enable_replica() records the stat fingerprint of
-    # the file just loaded; refresh_from_disk() -- called once per request
-    # by the app -- stats the file again (the only stat of the check) and,
-    # if it changed, reloads it and swaps the snapshot/log head in under
-    # _lock.  A reload that fails, or that would move epoch/floor
-    # backwards, keeps the last good snapshot and records a short error
-    # for /v1/health ("state": "stale"); the exact failed fingerprint is
-    # remembered so a corrupt file is not re-decrypted on every request
-    # until it changes again.
+    # writes nothing.  refresh_from_disk() -- called once per request by
+    # the app -- stats the file (the fast path: one os.stat).  It reads
+    # and hashes the file (SHA-256) when the stat changed since the last
+    # hashed read, when a transient read error is pending retry, or at
+    # least once per _replica_check_seconds -- the periodic hash catches
+    # changes whose stat tuple does not move (a same-size retire on a
+    # coarse-mtime filesystem, an mtime-preserving copy).  The bytes
+    # hashed are the bytes decrypted (load_bytes), and the stored hash /
+    # stat are those of that one read, so a swap between stat, read and
+    # decrypt cannot be remembered under the wrong identity.  Content
+    # failures (decrypt/corrupt/backwards) are memoized by content hash;
+    # read errors (OSError opening/reading, e.g. a transient Windows
+    # sharing denial during the primary's replace) are never memoized
+    # and are retried on the next request.  Failures keep the last good
+    # snapshot and set replica_error on it for /v1/health ("stale").
 
     @property
     def is_replica(self) -> bool:
@@ -707,30 +771,74 @@ class Keystore:
 
     @property
     def replica_error(self) -> str | None:
-        """Short reason the last replica reload failed, or None if current."""
-        return self._replica_error
+        """Short reason the last replica reload failed, or None if current.
 
-    def enable_replica(self) -> None:
-        """Mark this keystore a read-only replica of its state file."""
-        self._replica = True
-        self._file_fingerprint = _state_fingerprint(self._path)
-        self._failed_fingerprint = None
-        self._replica_error = None
+        Read from the current snapshot, so it is consistent with the
+        epoch/floor a health reply pairs it with."""
+        return self._snapshot.replica_error
+
+    def enable_replica(self, check_seconds: float = 1.0, clock: Callable[[], float] = time.monotonic) -> None:
+        """Mark this keystore a read-only replica of its state file.
+
+        ``check_seconds`` bounds how long a same-stat change can go
+        unnoticed (the periodic content hash); ``clock`` is injectable
+        for tests.  The content hash/stat recorded by ``load`` (or
+        ``create``) are kept, so the snapshot already serving is the
+        baseline the first refresh compares against."""
+        if isinstance(check_seconds, bool):
+            raise ValueError("replica check interval must be at least 0.1 seconds")
+        try:
+            seconds = float(check_seconds)
+        except (TypeError, ValueError):
+            raise ValueError("replica check interval must be at least 0.1 seconds") from None
+        if not math.isfinite(seconds) or seconds < 0.1:
+            raise ValueError("replica check interval must be at least 0.1 seconds")
+        self._replica_check_seconds = seconds
+        self._clock = clock
+        self._failed_hash = None
+        self._read_error_pending = False
         self._logged_replica_error = None
+        self._last_hash_check = float(clock())
+        with self._lock:
+            self._replica = True
+            self._snapshot = replace(self._snapshot, is_replica=True)
 
-    def _note_replica_error(self, reason: str, fingerprint: tuple[int, int, int] | None) -> None:
-        reason = " ".join(reason.split())[:200] or "state file reload failed"
-        self._replica_error = reason
-        self._failed_fingerprint = fingerprint
-        if self._logged_replica_error != reason:
-            self._logged_replica_error = reason
-            logger.error("replica keeping last good state from %s: %s", self._path, reason)
+    def _set_replica_error(
+        self, short_reason: str, full_reason: str, *, failed_hash: str | None, read_pending: bool
+    ) -> None:
+        """Record a replica failure.  Caller holds ``_replica_lock``.
+
+        The health-visible reason is short and carries no path; the full
+        reason (with path) is logged server-side, once per distinct
+        failure.  The error is swapped into the snapshot under ``_lock``
+        so health never pairs a new epoch with a stale error (or the
+        reverse)."""
+        short = " ".join(short_reason.split())[:200] or "state file reload failed"
+        self._failed_hash = failed_hash
+        self._read_error_pending = read_pending
+        with self._lock:
+            self._snapshot = replace(self._snapshot, replica_error=short)
+        if self._logged_replica_error != full_reason:
+            self._logged_replica_error = full_reason
+            logger.error("replica keeping last good state: %s", full_reason)
+
+    def _clear_replica_error(self) -> None:
+        """Caller holds ``_replica_lock``; the file content is current again."""
+        self._failed_hash = None
+        self._read_error_pending = False
+        self._logged_replica_error = None
+        with self._lock:
+            if self._snapshot.replica_error is not None:
+                self._snapshot = replace(self._snapshot, replica_error=None)
 
     def refresh_from_disk(self) -> None:
         """Replica only, once per request: reload if the state file changed.
 
         Never raises.  Only one caller reloads at a time (non-blocking
         lock); concurrent callers keep using the current snapshot.
+        Fast path: one ``os.stat`` and no read.  A read+hash happens when
+        the stat moved since the last hashed read, when a transient read
+        error is pending, or when the check interval has elapsed.
         """
         if not self._replica:
             return
@@ -738,50 +846,96 @@ class Keystore:
             return
         try:
             fingerprint = _state_fingerprint(self._path)
-            if fingerprint is not None and fingerprint == self._file_fingerprint:
-                self._replica_error = None
-                self._failed_fingerprint = None
-                self._logged_replica_error = None
-                return
-            if fingerprint is not None and fingerprint == self._failed_fingerprint:
-                return  # this exact file version already failed; stay stale
             if fingerprint is None:
-                self._note_replica_error(f"cannot stat state file {self._path}", None)
+                self._set_replica_error(
+                    "cannot stat state file",
+                    f"cannot stat state file {self._path}",
+                    failed_hash=self._failed_hash,
+                    read_pending=True,
+                )
+                return
+            periodic_due = float(self._clock()) - self._last_hash_check >= self._replica_check_seconds
+            if fingerprint == self._state_stat and not periodic_due and not self._read_error_pending:
                 return
             try:
-                fresh = Keystore.load(self._path, self._master)
+                data, read_stat = _read_state_bytes(self._path)
+            except OSError as exc:
+                self._set_replica_error(
+                    "cannot read state file",
+                    f"cannot read state file {self._path}: {exc.strerror or exc}",
+                    failed_hash=self._failed_hash,
+                    read_pending=True,
+                )
+                return
+            if read_stat is None:
+                read_stat = fingerprint
+            content_hash = hashlib.sha256(data).hexdigest()
+            self._last_hash_check = float(self._clock())
+            self._read_error_pending = False
+            if content_hash == self._content_hash:
+                self._state_stat = read_stat
+                self._clear_replica_error()
+                return
+            if content_hash == self._failed_hash:
+                self._state_stat = read_stat
+                return  # same bad bytes as last time: stay stale, no decrypt
+            try:
+                fresh = Keystore.load_bytes(self._path, self._master, data)
             except Exception as exc:
-                reason = " ".join(str(exc).split())
-                self._note_replica_error(reason or "state file reload failed", fingerprint)
+                self._state_stat = read_stat
+                if isinstance(exc, KeystoreError):
+                    short = " ".join(str(exc).split()) or "state file reload failed"
+                    short = short.replace(str(self._path), "state file")
+                else:
+                    short = "state file is corrupt or cannot be decrypted"
+                self._set_replica_error(
+                    short,
+                    f"replica reload of {self._path} failed: {exc!r}",
+                    failed_hash=content_hash,
+                    read_pending=False,
+                )
                 return
             new_snap = fresh.snapshot()
             current = self._snapshot
+            backwards: str | None = None
             if new_snap.epoch < current.epoch:
-                self._note_replica_error(
-                    f"state file epoch went backwards ({new_snap.epoch} < {current.epoch}); refusing it",
-                    fingerprint,
+                backwards = (
+                    f"state file epoch went backwards ({new_snap.epoch} < {current.epoch}); refusing it"
                 )
-                return
-            if new_snap.min_creation_epoch < current.min_creation_epoch:
-                self._note_replica_error(
+            elif new_snap.min_creation_epoch < current.min_creation_epoch:
+                backwards = (
                     "state file min_creation_epoch went backwards "
-                    f"({new_snap.min_creation_epoch} < {current.min_creation_epoch}); refusing it",
-                    fingerprint,
+                    f"({new_snap.min_creation_epoch} < {current.min_creation_epoch}); refusing it"
+                )
+            if backwards is not None:
+                self._state_stat = read_stat
+                self._set_replica_error(
+                    backwards,
+                    f"replica reload of {self._path} refused: {backwards}",
+                    failed_hash=content_hash,
+                    read_pending=False,
                 )
                 return
             with self._lock:
-                self._snapshot = new_snap
+                self._snapshot = replace(new_snap, is_replica=True, replica_error=None)
                 self._scheme = fresh._scheme
                 self._log_seq = fresh._log_seq
                 self._log_mac = fresh._log_mac
                 self._log_cache = fresh._log_cache
-            self._file_fingerprint = fingerprint
-            self._failed_fingerprint = None
-            self._replica_error = None
+            self._content_hash = content_hash
+            self._state_stat = read_stat
+            self._failed_hash = None
             self._logged_replica_error = None
         except Exception as exc:  # a replica refresh must never fail a request
-            reason = " ".join(str(exc).split())
-            self._note_replica_error(reason or "state file reload failed", None)
+            try:
+                self._set_replica_error(
+                    "state file reload failed",
+                    f"replica refresh of {self._path} failed: {exc!r}",
+                    failed_hash=self._failed_hash,
+                    read_pending=True,
+                )
+            except Exception:
+                pass
         finally:
             self._replica_lock.release()
 
