@@ -447,13 +447,19 @@ def create_app(
         client_id = _client_field(data)
         if (retry_after := login_limiter.begin_register(client_id)) is not None:
             raise ApiError(429, "too many attempts", headers={"Retry-After": str(retry_after)})
-        salt = os.urandom(SALT_LEN)
-        x = await _argon(password, salt, argon_params, limiter)
-        _snap, envelope = await mint(
-            uid,
-            x,
-            lambda snap, record: encode_envelope(snap.epoch, argon_params, salt, record),
-        )
+        try:
+            salt = os.urandom(SALT_LEN)
+            x = await _argon(password, salt, argon_params, limiter)
+            _snap, envelope = await mint(
+                uid,
+                x,
+                lambda snap, record: encode_envelope(snap.epoch, argon_params, salt, record),
+            )
+        except Exception:
+            # No answer was produced (e.g. 503): refund the client token,
+            # like a verify attempt's tokens are refunded.
+            login_limiter.refund_register_attempt(client_id)
+            raise
         return JSONResponse({"record": envelope})
 
     @_endpoint
@@ -468,10 +474,11 @@ def create_app(
             raise ApiError(400, "record must be a string or null")
         # Refuse here, before Argon2 and before touching the record, when
         # the per-user failure bucket (or the per-client attempt bucket)
-        # is empty -- unless this is a trusted (user, client) pair.  An
-        # allowed attempt reserves its user token immediately, so
-        # concurrent attempts cannot all pass against the same tokens;
-        # the finally below refunds it if no answer is produced.
+        # is empty -- unless this is a trusted (user, client) pair not
+        # already in flight.  An allowed attempt reserves its tokens
+        # immediately, so concurrent attempts cannot all pass against the
+        # same tokens; the finally below refunds the reserved user and
+        # client tokens if no answer is produced.
         gate = login_limiter.begin_verify(uid, client_id)
         if isinstance(gate, int):
             raise ApiError(429, "too many attempts", headers={"Retry-After": str(gate)})

@@ -96,8 +96,10 @@ your app does not need to do any cryptography.
 user's bucket up front (default capacity 10, refilling one token per
 60 s), so concurrent attempts cannot all pass against the same tokens:
 a `200 {"ok": false}` (including `record: null`) keeps the token spent,
-a successful verify refills the bucket to full, and a request that ends
-without an answer (e.g. `503`) refunds the reserved token. If the
+a successful verify refills the bucket to full minus the tokens held by
+attempts still in flight (their later failures still count), and a
+request that ends without an answer (e.g. `503`) refunds the reserved
+user and client tokens. If the
 request carries a `client`, each verify/register attempt also spends one
 token from that client's bucket (default capacity 100, refilling one per
 second). Defaults are configurable on `serve`
@@ -109,7 +111,10 @@ second). Defaults are configurable on `serve`
 bucket is empty, an attempt is still allowed through if it carries a
 `client` whose bucket is not empty and that (user, client) pair is
 trusted — it has had a successful login before and no failure since —
-so a legitimate user can still log in from a previously used client
+and no other attempt from that pair is already in flight (the bypass
+is single-flight; a success restores the trust, a failure removes it,
+a refund restores it), so a legitimate user can still log in from a
+previously used client
 even after an attacker exhausts the bucket, while a client that has
 never succeeded cannot bypass the limit. See [keyholder.md](keyholder.md)
 ("Login attempt limits") for the trade-off.

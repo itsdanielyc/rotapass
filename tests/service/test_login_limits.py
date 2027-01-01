@@ -20,6 +20,7 @@ from ..conftest import (
     API_TOKEN,
     make_service,
     register,
+    rotate,
 )
 
 _MISSING = object()
@@ -356,7 +357,9 @@ def test_limiter_tables_are_bounded_and_keyed_by_hmac():
         assert not isinstance(res, int)
         limiter.record_success(res)  # trusted pair entry
         assert limiter.begin_register(f"client{i}".encode()) is None
-    assert len(limiter._users) == 3
+    # A success refills the user bucket to full, and a full bucket has no
+    # entry at all (entries exist only while tokens are spent).
+    assert len(limiter._users) == 0
     assert len(limiter._clients) == 3
     assert len(limiter._pairs) == 3
     # Raw identifiers are never kept as keys; keys are HMAC-SHA256 digests.
@@ -426,6 +429,261 @@ def test_limiter_refund_returns_reserved_token():
     limiter.record_failure(second)
     second.refund()  # no-op after the failure settled the attempt
     assert limiter.begin_verify(b"alice", None) == 60
+
+
+def _begin(limiter, user, client=None):
+    res = limiter.begin_verify(user, client)
+    assert not isinstance(res, int)
+    return res
+
+
+def test_trusted_bypass_is_single_flight_when_all_begun_first():
+    from rotapass.service.limits import LoginLimiter
+
+    limiter = LoginLimiter(
+        login_failures=2,
+        login_refill_seconds=60,
+        client_attempts=0,
+        client_refill_seconds=1,
+        clock=FakeClock(),
+    )
+    limiter.record_success(_begin(limiter, b"alice", b"mine"))  # trusted pair
+    for _ in range(2):
+        _fail(limiter, b"alice", b"attacker")  # empty the user bucket
+    # Hold every attempt open before settling any: only one bypass may pass.
+    results = [limiter.begin_verify(b"alice", b"mine") for _ in range(30)]
+    passed = [r for r in results if not isinstance(r, int)]
+    denied = [r for r in results if isinstance(r, int)]
+    assert len(passed) == 1
+    assert denied == [60] * 29
+    limiter.record_failure(passed[0])  # the bypass failure spends the trust
+    assert limiter.begin_verify(b"alice", b"mine") == 60
+
+
+def test_bypass_in_flight_is_charged_by_an_intervening_success():
+    from rotapass.service.limits import LoginLimiter
+
+    def fresh(failures):
+        limiter = LoginLimiter(
+            login_failures=failures,
+            login_refill_seconds=60,
+            client_attempts=0,
+            client_refill_seconds=1,
+            clock=FakeClock(),
+        )
+        limiter.record_success(_begin(limiter, b"alice", b"mine"))  # trusted pair
+        return limiter
+
+    # A bypass in flight when a reserved attempt succeeds is charged
+    # against the refill: its later failure still costs a token.
+    limiter = fresh(2)
+    winner = _begin(limiter, b"alice", b"attacker")
+    other = _begin(limiter, b"alice", b"attacker")  # bucket now empty
+    bypass = _begin(limiter, b"alice", b"mine")
+    limiter.record_success(winner)
+    limiter.record_failure(other)
+    limiter.record_failure(bypass)
+    assert limiter.begin_verify(b"alice", b"attacker") == 60
+
+    # A bypass refunded after such a success returns its charge instead.
+    limiter = fresh(1)
+    winner = _begin(limiter, b"alice", b"attacker")  # bucket now empty
+    bypass = _begin(limiter, b"alice", b"mine")
+    limiter.record_success(winner)
+    bypass.refund()
+    limiter.record_failure(_begin(limiter, b"alice", b"attacker"))
+
+
+def test_reservation_all_begun_before_any_settled_caps_at_f():
+    from rotapass.service.limits import LoginLimiter
+
+    limiter = LoginLimiter(
+        login_failures=10,
+        login_refill_seconds=60,
+        client_attempts=0,
+        client_refill_seconds=1,
+        clock=FakeClock(),
+    )
+    # Begin all attempts before settling any: spending must already have
+    # happened at begin, so at most F can pass.
+    results = [limiter.begin_verify(b"alice", None) for _ in range(20)]
+    passed = [r for r in results if not isinstance(r, int)]
+    denied = [r for r in results if isinstance(r, int)]
+    assert len(passed) == 10
+    assert denied == [60] * 10
+    for attempt in passed:
+        limiter.record_failure(attempt)
+    assert limiter.begin_verify(b"alice", None) == 60
+
+
+def test_spraying_invented_users_does_not_reset_spent_victim_bucket():
+    from rotapass.service.limits import LoginLimiter
+
+    limiter = LoginLimiter(
+        login_failures=10,
+        login_refill_seconds=60,
+        client_attempts=0,
+        client_refill_seconds=1,
+        clock=FakeClock(),
+        max_entries=5,
+    )
+    for _ in range(10):
+        _fail(limiter, b"victim")
+    assert limiter.begin_verify(b"victim", None) == 60
+    # Spray far more than max_entries invented users, each failing once.
+    # Each sprayed entry has spent only one token, so eviction must take
+    # sprayed entries before the victim's empty bucket.
+    for i in range(25):
+        _fail(limiter, f"invented{i}".encode())
+    assert len(limiter._users) <= 5
+    assert limiter.begin_verify(b"victim", None) == 60
+
+
+def test_refund_spraying_creates_no_user_entries():
+    from rotapass.service.limits import LoginLimiter
+
+    limiter = LoginLimiter(
+        login_failures=10,
+        login_refill_seconds=60,
+        client_attempts=0,
+        client_refill_seconds=1,
+        clock=FakeClock(),
+        max_entries=5,
+    )
+    for _ in range(10):
+        _fail(limiter, b"victim")
+    # 503-style spraying: begin then refund, for many invented users.
+    for i in range(25):
+        _begin(limiter, f"invented{i}".encode()).refund()
+    # Refunded-back-to-full buckets keep no entry: only the victim remains.
+    assert len(limiter._users) == 1
+    assert limiter.begin_verify(b"victim", None) == 60
+
+
+def test_success_with_attempts_in_flight_does_not_forgive_them():
+    from rotapass.service.limits import LoginLimiter
+
+    limiter = LoginLimiter(
+        login_failures=3,
+        login_refill_seconds=60,
+        client_attempts=0,
+        client_refill_seconds=1,
+        clock=FakeClock(),
+    )
+    first, second, third = (_begin(limiter, b"alice") for _ in range(3))
+    limiter.record_success(first)
+    limiter.record_failure(second)
+    limiter.record_failure(third)
+    # The success refilled to F minus the two still in flight, and those
+    # two failures settled normally afterwards: exactly one more failure
+    # fits the budget, no more.
+    extra = _begin(limiter, b"alice")
+    limiter.record_failure(extra)
+    assert limiter.begin_verify(b"alice", None) == 60
+
+
+def test_client_token_refunded_when_attempt_refunded():
+    from rotapass.service.limits import LoginLimiter
+
+    limiter = LoginLimiter(
+        login_failures=0,
+        login_refill_seconds=60,
+        client_attempts=1,
+        client_refill_seconds=10,
+        clock=FakeClock(),
+    )
+    first = _begin(limiter, b"alice", b"shared")
+    first.refund()
+    first.refund()  # exactly once: must not mint a second client token
+    second = _begin(limiter, b"alice", b"shared")
+    limiter.record_failure(second)
+    assert limiter.begin_verify(b"alice", b"shared") == 10
+
+
+def test_503_refunds_client_token(tmp_path, monkeypatch):
+    clock = FakeClock()
+    svc = _limited(
+        tmp_path,
+        clock,
+        login_failures=10,
+        login_refill_seconds=60,
+        client_attempts=1,
+        client_refill_seconds=60,
+        max_concurrent_argon=1,
+    )
+    record = register(svc.client)
+    entered = threading.Event()
+    release = threading.Event()
+    real = app_module.argon2id_hash
+
+    def slow(password, salt, params=TEST_ONLY):
+        entered.set()
+        release.wait(timeout=10)
+        return real(password, salt, params)
+
+    monkeypatch.setattr(app_module, "argon2id_hash", slow)
+    results = {}
+
+    def blocker():
+        results["blocker"] = _reg(svc.client, "bob", "pw-bob")
+
+    bt = threading.Thread(target=blocker)
+    bt.start()
+    try:
+        assert entered.wait(timeout=10)
+        r = _ver(svc.client, "alice", "wrong", record, "shared")
+        assert r.status_code == 503 and r.headers["Retry-After"] == "1"
+    finally:
+        release.set()
+        bt.join(timeout=10)
+    assert not bt.is_alive()
+    assert results["blocker"].status_code == 200
+    # The 503 refunded the sole client token: one answered attempt fits...
+    r = _ver(svc.client, "alice", "wrong", record, "shared")
+    assert r.status_code == 200 and r.json() == {"ok": False}
+    # ...and that answered attempt spends it again.
+    assert _ver(svc.client, "alice", "wrong", record, "shared").status_code == 429
+
+
+def test_refresh_path_success_resets_bucket_and_trusts_pair(tmp_path):
+    clock = FakeClock()
+    svc = _limited(tmp_path, clock, login_failures=2, login_refill_seconds=60)
+    record = register(svc.client)
+    rotate(svc.client)  # the stored record is now stale: next success refreshes
+    assert _ver(svc.client, "alice", "wrong", record, "attacker").json() == {"ok": False}
+    r = _ver(svc.client, "alice", "correct horse battery staple", record, "mine")
+    assert r.status_code == 200 and r.json().get("ok") is True
+    refreshed = r.json()["record"]
+    assert refreshed != record
+    # The refresh counted as a success: the bucket refilled to full...
+    for _ in range(2):
+        assert _ver(svc.client, "alice", "wrong", refreshed, "attacker").json() == {"ok": False}
+    assert _ver(svc.client, "alice", "wrong", refreshed, "attacker").status_code == 429
+    # ...and (alice, "mine") is trusted, so it can still log in.
+    r = _ver(svc.client, "alice", "correct horse battery staple", refreshed, "mine")
+    assert r.status_code == 200 and r.json() == {"ok": True}
+
+
+def test_trust_does_not_transfer_between_users(tmp_path, monkeypatch):
+    clock = FakeClock()
+    svc = _limited(tmp_path, clock, login_failures=2, login_refill_seconds=60)
+    alice_record = register(svc.client)
+    bob_record = _reg(svc.client, "bob", "bob correct password").json()["record"]
+    good_alice = "correct horse battery staple"
+    # (alice, "mine") becomes trusted; bob's bucket is then emptied.
+    assert _ver(svc.client, "alice", good_alice, alice_record, "mine").json() == {"ok": True}
+    for _ in range(2):
+        assert _ver(svc.client, "bob", "wrong", bob_record, "attacker").json() == {"ok": False}
+    calls = _count_argon(monkeypatch)
+    # The same client string is not trusted for bob: refused before Argon2.
+    r = _ver(svc.client, "bob", "bob correct password", bob_record, "mine")
+    assert r.status_code == 429 and len(calls) == 0
+    # Control: empty alice's bucket and the trusted pair still gets in.
+    for _ in range(2):
+        assert _ver(svc.client, "alice", "wrong", alice_record, "attacker").json() == {"ok": False}
+    r = _ver(svc.client, "alice", good_alice, alice_record, "mine")
+    assert r.status_code == 200 and r.json() == {"ok": True}
+    assert len(calls) == 3
 
 
 def test_503_returns_reserved_user_token(tmp_path, monkeypatch):

@@ -9,23 +9,41 @@ Two token buckets, all held in this process only:
 ``begin_verify`` refuses (returns a Retry-After in seconds) when the
 relevant bucket is empty, without the caller running Argon2.  Otherwise
 it spends the tokens up front and returns a :class:`VerifyAttempt`
-handle: recording a failure keeps the user token spent, recording a
-success refills the bucket, and refunding (the caller does this when a
-request ends without an answer, e.g. a 503) gives the token back.  The
-reservation is what closes the concurrency window: simultaneous
-attempts cannot all pass the check against the same tokens.
+handle: recording a failure keeps the tokens spent, recording a success
+refills the user bucket, and refunding (the caller does this when a
+request ends without an answer, e.g. a 503) gives the user *and* client
+tokens back.  The reservation is what closes the concurrency window:
+simultaneous attempts cannot all pass the check against the same tokens.
+Each bucket also counts its still-in-flight reservations, so a success
+refills the user bucket only to ``F`` minus that count: attempts already
+in flight when the success lands still settle normally afterwards and
+their failures still cost tokens.
 
 One exception keeps an attacker from cheaply locking a user out: when
-the user bucket is empty, an attempt is allowed through (without
-spending a user token) only if its (user, client) pair is *trusted* --
-it has had a successful login in this process and no failure since.  A
-failure from a trusted pair removes its trust until its next success.
-Inventing fresh client strings therefore buys an attacker nothing.
+the user bucket is empty, an attempt is allowed through (without a
+reserved user token) only if its (user, client) pair is *trusted* -- it
+has had a successful login in this process and no failure since.  Using
+the bypass marks the pair in-flight, so a second concurrent attempt
+from the same pair cannot also bypass: success restores the trust,
+failure removes it, and a refund restores it.  A bypass attempt also
+counts as in-flight on the user bucket for refill purposes, so a success
+landing while it is in flight is charged for it and its later failure
+still costs one token from the refilled bucket.  Inventing fresh client
+strings therefore buys an attacker nothing.
 
 Keys are HMAC-SHA256 digests under a random per-process key, so neither
-user ids nor client strings are retained.  Each table is a bounded LRU.
-With several service instances behind a load balancer the effective
-limit is multiplied by the number of instances.
+user ids nor client strings are retained.  Each table is bounded.  A
+bucket that is full (new, refilled to full, or refunded back to full)
+has no entry at all: entries exist only while tokens are spent or
+reservations are in flight, so spraying begins that end in a refund
+creates no lasting entries.  When a table is over its bound, eviction
+scans the 16 oldest entries and evicts the least valuable one: for
+buckets the one with the most tokens (after refill), for pairs an
+untrusted one before a trusted one (oldest wins ties).  A nearly empty
+victim bucket is therefore not evicted ahead of sprayed entries that
+have spent only one token each.  With several service instances behind
+a load balancer the effective limit is multiplied by the number of
+instances.
 """
 
 from __future__ import annotations
@@ -43,17 +61,22 @@ from dataclasses import dataclass
 __all__ = ["LoginLimiter", "VerifyAttempt"]
 
 _EPS = 1e-9
+_EVICT_SCAN = 16
 
 
 @dataclass
 class _Bucket:
     tokens: float
     updated: float
+    inflight: int = 0
+    bypass_inflight: int = 0
+    refill_gen: int = 0
 
 
 @dataclass
 class _Pair:
     trusted: bool
+    inflight: int = 0
 
 
 def _capacity(name: str, value: int) -> int:
@@ -117,26 +140,114 @@ class LoginLimiter:
     def _retry_after(tokens: float, period: float) -> int:
         return max(1, math.ceil((1.0 - tokens) * period - _EPS))
 
-    def _evict(self, table: OrderedDict) -> None:
-        while len(table) > self.max_entries:
-            table.popitem(last=False)
+    @staticmethod
+    def _is_full(bucket: _Bucket, capacity: int) -> bool:
+        # A full bucket with reservations still in flight must keep its
+        # entry: the in-flight count is part of its state (a success
+        # refills to capacity minus that count).
+        return (
+            bucket.inflight == 0 and bucket.bypass_inflight == 0 and bucket.tokens >= float(capacity) - _EPS
+        )
 
-    def _bucket(self, table: OrderedDict[bytes, _Bucket], key: bytes, capacity: int, now: float) -> _Bucket:
+    def _existing_bucket(
+        self,
+        table: OrderedDict[bytes, _Bucket],
+        key: bytes,
+        capacity: int,
+        period: float,
+        now: float,
+    ) -> _Bucket | None:
+        """Refilled bucket for ``key``, or ``None`` when absent/full."""
         bucket = table.get(key)
         if bucket is None:
-            bucket = _Bucket(float(capacity), now)
-            table[key] = bucket
-            self._evict(table)
-        else:
-            table.move_to_end(key)
+            return None
+        self._refill(bucket, capacity, period, now)
+        if self._is_full(bucket, capacity):
+            del table[key]
+            return None
+        table.move_to_end(key)
         return bucket
 
-    def _pair_trusted(self, pair_key: bytes) -> bool:
+    def _store_bucket(
+        self,
+        table: OrderedDict[bytes, _Bucket],
+        key: bytes,
+        bucket: _Bucket,
+        capacity: int,
+        period: float,
+        now: float,
+    ) -> None:
+        if self._is_full(bucket, capacity):
+            table.pop(key, None)
+            return
+        table[key] = bucket
+        table.move_to_end(key)
+        self._evict_buckets(table, capacity, period, now)
+
+    def _user_bucket(self, key: bytes, now: float) -> _Bucket | None:
+        return self._existing_bucket(self._users, key, self.login_failures, self.login_refill_seconds, now)
+
+    def _client_bucket(self, key: bytes, now: float) -> _Bucket | None:
+        return self._existing_bucket(
+            self._clients, key, self.client_attempts, self.client_refill_seconds, now
+        )
+
+    def _put_user_bucket(self, key: bytes, bucket: _Bucket, now: float) -> None:
+        self._store_bucket(self._users, key, bucket, self.login_failures, self.login_refill_seconds, now)
+
+    def _put_client_bucket(self, key: bytes, bucket: _Bucket, now: float) -> None:
+        self._store_bucket(self._clients, key, bucket, self.client_attempts, self.client_refill_seconds, now)
+
+    def _evict_buckets(
+        self,
+        table: OrderedDict[bytes, _Bucket],
+        capacity: int,
+        period: float,
+        now: float,
+    ) -> None:
+        # Among the 16 oldest entries, evict the one with the most tokens
+        # (after refill): it has spent the least, so forgetting it costs
+        # the fewest guesses.  Ties go to the oldest such entry.
+        while len(table) > self.max_entries:
+            victim_key: bytes | None = None
+            victim_tokens = 0.0
+            for key, bucket in list(table.items())[:_EVICT_SCAN]:
+                self._refill(bucket, capacity, period, now)
+                if victim_key is None or bucket.tokens > victim_tokens:
+                    victim_key = key
+                    victim_tokens = bucket.tokens
+            assert victim_key is not None
+            del table[victim_key]
+
+    def _existing_pair(self, pair_key: bytes) -> _Pair | None:
         pair = self._pairs.get(pair_key)
-        if pair is None:
-            return False
+        if pair is not None:
+            self._pairs.move_to_end(pair_key)
+        return pair
+
+    def _store_pair(self, pair_key: bytes, pair: _Pair) -> None:
+        if not pair.trusted and pair.inflight == 0:
+            # No trust and nothing in flight: an absent entry says the same.
+            self._pairs.pop(pair_key, None)
+            return
+        self._pairs[pair_key] = pair
         self._pairs.move_to_end(pair_key)
-        return pair.trusted
+        self._evict_pairs()
+
+    def _evict_pairs(self) -> None:
+        # Among the 16 oldest entries, evict the least valuable: an
+        # untrusted pair before a trusted one, and a pair with nothing in
+        # flight before one in use.  Ties go to the oldest such entry.
+        while len(self._pairs) > self.max_entries:
+            victim_key: bytes | None = None
+            victim_score: tuple[bool, bool] | None = None
+            for key, pair in list(self._pairs.items())[:_EVICT_SCAN]:
+                score = (pair.trusted, pair.inflight > 0)
+                if victim_score is None or score < victim_score:
+                    victim_key = key
+                    victim_score = score
+            assert victim_key is not None
+            del self._pairs[victim_key]
 
     def begin_verify(self, user: bytes, client: bytes | None) -> VerifyAttempt | int:
         """Gate a verify attempt before Argon2 and reserve its tokens.
@@ -146,7 +257,9 @@ class LoginLimiter:
         client was given and that limit is on) and, unless this is a
         trusted-client bypass, one user token, and returns the handle the
         caller settles with :meth:`record_failure`, :meth:`record_success`,
-        or ``attempt.refund()`` if no answer is produced.
+        or ``attempt.refund()`` if no answer is produced.  A bypass marks
+        its pair in-flight, so no other attempt can bypass on that pair
+        until this one settles.
         """
         user_enabled = self.login_failures > 0
         client_enabled = client is not None and self.client_attempts > 0
@@ -161,24 +274,50 @@ class LoginLimiter:
         with self._lock:
             client_bucket = None
             if client_enabled:
-                client_bucket = self._bucket(self._clients, client_key, self.client_attempts, now)
-                self._refill(client_bucket, self.client_attempts, self.client_refill_seconds, now)
-                if client_bucket.tokens < 1.0 - _EPS:
-                    return self._retry_after(client_bucket.tokens, self.client_refill_seconds)
+                client_bucket = self._client_bucket(client_key, now)
+                available = float(self.client_attempts) if client_bucket is None else client_bucket.tokens
+                if available < 1.0 - _EPS:
+                    return self._retry_after(available, self.client_refill_seconds)
             reserved = False
+            bypass = False
             user_bucket = None
+            pair = None
             if user_enabled:
-                user_bucket = self._bucket(self._users, user_key, self.login_failures, now)
-                self._refill(user_bucket, self.login_failures, self.login_refill_seconds, now)
-                if user_bucket.tokens >= 1.0 - _EPS:
+                user_bucket = self._user_bucket(user_key, now)
+                available = float(self.login_failures) if user_bucket is None else user_bucket.tokens
+                if pair_key:
+                    pair = self._existing_pair(pair_key)
+                if available >= 1.0 - _EPS:
                     reserved = True
-                elif not (pair_key and self._pair_trusted(pair_key)):
-                    return self._retry_after(user_bucket.tokens, self.login_refill_seconds)
-            if client_bucket is not None:
+                elif pair is not None and pair.trusted and pair.inflight == 0:
+                    bypass = True
+                else:
+                    return self._retry_after(available, self.login_refill_seconds)
+            if client_enabled:
+                if client_bucket is None:
+                    client_bucket = _Bucket(float(self.client_attempts), now)
                 client_bucket.tokens = max(0.0, client_bucket.tokens - 1.0)
-            if reserved and user_bucket is not None:
+                client_bucket.inflight += 1
+                self._put_client_bucket(client_key, client_bucket, now)
+            if reserved:
+                if user_bucket is None:
+                    user_bucket = _Bucket(float(self.login_failures), now)
                 user_bucket.tokens = max(0.0, user_bucket.tokens - 1.0)
-            return VerifyAttempt(self, user_key, pair_key, reserved)
+                user_bucket.inflight += 1
+                self._put_user_bucket(user_key, user_bucket, now)
+            bypass_gen = 0
+            if bypass:
+                assert user_bucket is not None
+                # No token is spent now, but the bypass counts as
+                # in-flight: a success landing meanwhile refills to
+                # capacity minus in-flight attempts, charging this one.
+                user_bucket.bypass_inflight += 1
+                bypass_gen = user_bucket.refill_gen
+                self._put_user_bucket(user_key, user_bucket, now)
+            if pair is not None:
+                pair.inflight += 1
+                self._pairs.move_to_end(pair_key)
+            return VerifyAttempt(self, user_key, pair_key, reserved, client_key, bypass, bypass_gen)
 
     def begin_register(self, client: bytes | None) -> int | None:
         """Gate a register attempt: spend one client token if allowed."""
@@ -187,53 +326,135 @@ class LoginLimiter:
         now = float(self._clock())
         client_key = self._digest(b"client", client)
         with self._lock:
-            bucket = self._bucket(self._clients, client_key, self.client_attempts, now)
-            self._refill(bucket, self.client_attempts, self.client_refill_seconds, now)
-            if bucket.tokens < 1.0 - _EPS:
-                return self._retry_after(bucket.tokens, self.client_refill_seconds)
+            bucket = self._client_bucket(client_key, now)
+            available = float(self.client_attempts) if bucket is None else bucket.tokens
+            if available < 1.0 - _EPS:
+                return self._retry_after(available, self.client_refill_seconds)
+            if bucket is None:
+                bucket = _Bucket(float(self.client_attempts), now)
             bucket.tokens = max(0.0, bucket.tokens - 1.0)
+            self._put_client_bucket(client_key, bucket, now)
             return None
 
+    def refund_register_attempt(self, client: bytes | None) -> None:
+        """Return a register's client token (no answer was produced)."""
+        if client is None or self.client_attempts == 0:
+            return
+        now = float(self._clock())
+        client_key = self._digest(b"client", client)
+        with self._lock:
+            bucket = self._client_bucket(client_key, now)
+            if bucket is None:
+                return  # absent means full already
+            bucket.tokens = min(float(self.client_attempts), bucket.tokens + 1.0)
+            self._put_client_bucket(client_key, bucket, now)
+
+    def _settle_user_bucket(self, attempt: VerifyAttempt, *, success: bool, refund: bool, now: float) -> None:
+        """Apply a settlement to the user bucket.  Caller holds the lock."""
+        if not attempt.user_key or self.login_failures == 0:
+            return
+        bucket = self._user_bucket(attempt.user_key, now)
+        if bucket is None:
+            bucket = _Bucket(float(self.login_failures), now)
+        if attempt.reserved:
+            bucket.inflight = max(0, bucket.inflight - 1)
+        elif attempt.bypass:
+            bucket.bypass_inflight = max(0, bucket.bypass_inflight - 1)
+        if success:
+            # Refill to full minus the attempts still in flight (reserved
+            # and bypass): those settle normally afterwards and are not
+            # forgiven.  The generation bump marks every bypass still in
+            # flight as charged by this refill.
+            bucket.tokens = float(self.login_failures - bucket.inflight - bucket.bypass_inflight)
+            bucket.updated = now
+            bucket.refill_gen += 1
+        elif refund:
+            if attempt.reserved or (attempt.bypass and bucket.refill_gen != attempt.bypass_gen):
+                # A reserved refund returns its token; a bypass refund
+                # returns its token only if a success charged it (above).
+                bucket.tokens = min(float(self.login_failures), bucket.tokens + 1.0)
+        # A failure keeps its token spent (already deducted at begin, or
+        # charged by an intervening success for a bypass).
+        self._put_user_bucket(attempt.user_key, bucket, now)
+
+    def _settle_client_bucket(self, attempt: VerifyAttempt, *, refund: bool, now: float) -> None:
+        """Apply a settlement to the client bucket.  Caller holds the lock."""
+        if not attempt.client_key or self.client_attempts == 0:
+            return
+        bucket = self._client_bucket(attempt.client_key, now)
+        if bucket is None:
+            bucket = _Bucket(float(self.client_attempts), now)
+        bucket.inflight = max(0, bucket.inflight - 1)
+        if refund:
+            bucket.tokens = min(float(self.client_attempts), bucket.tokens + 1.0)
+        self._put_client_bucket(attempt.client_key, bucket, now)
+
+    def _settle_pair(self, attempt: VerifyAttempt, *, success: bool, failure: bool, refund: bool) -> None:
+        """Apply a settlement to the (user, client) pair.  Caller holds the lock."""
+        if not attempt.pair_key:
+            return
+        pair = self._pairs.get(attempt.pair_key)
+        if failure:
+            if pair is None:
+                return
+            pair.inflight = max(0, pair.inflight - 1)
+            pair.trusted = False
+            self._store_pair(attempt.pair_key, pair)
+        elif success:
+            if pair is None:
+                pair = _Pair(True)
+            else:
+                pair.inflight = max(0, pair.inflight - 1)
+                pair.trusted = True
+            self._store_pair(attempt.pair_key, pair)
+        elif refund:
+            if pair is None:
+                # A bypass pair evicted mid-flight: the refund restores it.
+                if attempt.bypass:
+                    self._store_pair(attempt.pair_key, _Pair(True))
+                return
+            pair.inflight = max(0, pair.inflight - 1)
+            # Trust is unchanged: refunding a bypass makes the pair usable
+            # again (inflight back to zero), it does not re-trust a pair
+            # that a concurrent failure made untrusted.
+            self._pairs.move_to_end(attempt.pair_key)
+            self._store_pair(attempt.pair_key, pair)
+
     def _refund(self, attempt: VerifyAttempt) -> None:
-        """Give a reserved user token back (no-op once settled)."""
-        now = float(self._clock()) if attempt.reserved and self.login_failures > 0 else 0.0
+        """Give the reserved user and client tokens back (no-op once settled)."""
+        now = float(self._clock()) if (attempt.user_key or attempt.client_key) else 0.0
         with self._lock:
             if attempt._settled:
                 return
             attempt._settled = True
-            if not attempt.reserved or self.login_failures == 0 or not attempt.user_key:
-                return
-            bucket = self._bucket(self._users, attempt.user_key, self.login_failures, now)
-            self._refill(bucket, self.login_failures, self.login_refill_seconds, now)
-            bucket.tokens = min(float(self.login_failures), bucket.tokens + 1.0)
+            self._settle_user_bucket(attempt, success=False, refund=True, now=now)
+            self._settle_client_bucket(attempt, refund=True, now=now)
+            self._settle_pair(attempt, success=False, failure=False, refund=True)
 
     def record_failure(self, attempt: VerifyAttempt) -> None:
-        """Settle an attempt as failed: its reserved token stays spent and
+        """Settle an attempt as failed: its reserved tokens stay spent and
         its (user, client) pair, if trusted, loses that trust."""
+        now = float(self._clock()) if (attempt.user_key or attempt.client_key) else 0.0
         with self._lock:
             if attempt._settled:
                 return
             attempt._settled = True
-            if attempt.pair_key:
-                self._pairs.pop(attempt.pair_key, None)
+            self._settle_user_bucket(attempt, success=False, refund=False, now=now)
+            self._settle_client_bucket(attempt, refund=False, now=now)
+            self._settle_pair(attempt, success=False, failure=True, refund=False)
 
     def record_success(self, attempt: VerifyAttempt) -> None:
         """Settle an attempt as successful: refill the user bucket to full
-        and mark its (user, client) pair trusted."""
-        now = float(self._clock()) if self.login_failures > 0 else 0.0
+        (minus reservations still in flight) and mark its (user, client)
+        pair trusted."""
+        now = float(self._clock()) if (attempt.user_key or attempt.client_key) else 0.0
         with self._lock:
             if attempt._settled:
                 return
             attempt._settled = True
-            if self.login_failures == 0:
-                return
-            bucket = self._bucket(self._users, attempt.user_key, self.login_failures, now)
-            bucket.tokens = float(self.login_failures)
-            bucket.updated = now
-            if attempt.pair_key:
-                self._pairs[attempt.pair_key] = _Pair(True)
-                self._pairs.move_to_end(attempt.pair_key)
-                self._evict(self._pairs)
+            self._settle_user_bucket(attempt, success=True, refund=False, now=now)
+            self._settle_client_bucket(attempt, refund=False, now=now)
+            self._settle_pair(attempt, success=True, failure=False, refund=False)
 
 
 @dataclass
@@ -244,8 +465,11 @@ class VerifyAttempt:
     user_key: bytes
     pair_key: bytes
     reserved: bool
+    client_key: bytes = b""
+    bypass: bool = False
+    bypass_gen: int = 0
     _settled: bool = False
 
     def refund(self) -> None:
-        """Return the reserved token (call when no answer is produced)."""
+        """Return the reserved tokens (call when no answer is produced)."""
         self.limiter._refund(self)

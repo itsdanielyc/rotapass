@@ -105,8 +105,10 @@ Online password guessing through `/v1/verify` is throttled by default:
   60 s — so concurrent attempts cannot all pass against the same
   tokens. A failed verify (`200 {"ok": false}`, including unknown users
   submitted with `record: null`) keeps the token spent; a successful
-  verify refills the bucket to full; a request that ends without an
-  answer (e.g. `503`) refunds the reserved token. When the bucket is
+  verify refills the bucket to full minus the tokens held by attempts
+  still in flight (those attempts settle normally afterwards, so their
+  failures are not forgiven by the success); a request that ends without
+  an answer (e.g. `503`) refunds the reserved token. When the bucket is
   empty, verify answers `429 {"error": "too many attempts"}` with
   `Retry-After` set to the seconds until the next token (rounded up),
   without running Argon2 or touching the record.
@@ -115,7 +117,8 @@ Online password guessing through `/v1/verify` is throttled by default:
   peer is your app server, so it cannot see the end user itself), each
   verify and register attempt spends one token from that client's
   bucket — capacity 100 by default, refilling one per second. An empty
-  client bucket gets the same `429`. No `client` field means no
+  client bucket gets the same `429`. A request that ends without an
+  answer refunds its client token too. No `client` field means no
   per-client limit.
 
 **Lockout trade-off, plainly:** the per-user bucket alone would let an
@@ -125,7 +128,12 @@ Argon2 if it carries a `client` whose own bucket is not empty *and*
 that (user, client) pair is trusted: it has had a successful login
 before, in this process's memory, and no failure since that success (a
 failure from a trusted pair removes its trust until its next success).
-An attacker therefore **cannot bypass the per-user limit** by inventing
+The bypass is single-flight: using it marks the pair in flight, so a
+concurrent attempt from the same pair gets `429` instead of a second
+bypass (a success restores the trust, a failure removes it, a refund —
+no answer — restores it); a bypass in flight also counts against a
+refill landing meanwhile. An attacker therefore **cannot bypass the
+per-user limit** by inventing
 fresh client strings — a client that has never succeeded for the
 account gets `429` like any other attempt, so the limit means what it
 says. The user whose account is being attacked can still log in from a
@@ -139,9 +147,23 @@ Limits are **in memory, per process**: they reset on restart, and with
 several instances behind a load balancer the effective limit is
 multiplied by the number of instances (a shared backend can come
 later). Buckets are keyed by HMAC-SHA256 under a random per-process
-key (raw user ids and client strings are not kept) in bounded LRU
-tables of 100,000 entries each per table (user, client, and
-(user, client) pairs); the oldest entry is evicted past that.
+key (raw user ids and client strings are not kept) in bounded tables
+of 100,000 entries each per table (user, client, and (user, client)
+pairs). A bucket that is full has no entry at all — entries exist only
+while tokens are spent or attempts are in flight — so spraying
+attempts that end in a refund (e.g. `503`) creates no lasting entries.
+Past the bound, eviction scans the 16 oldest entries and evicts the
+least spent bucket (the most tokens left, after refill); pairs evict
+untrusted before trusted. The remaining bound, honestly: eviction is
+not impossible, just made expensive. To force out a victim bucket that
+has spent *k* tokens, an attacker must fill the table with entries at
+least as spent (no more tokens left than the victim's) — at the
+defaults, roughly 100,000 invented users each failing *k* verifies
+(about 1,000,000 Argon2 verifies to evict a fully spent bucket with
+*k* = 10, gaining one fresh bucket of 10 guesses), while the sprayed
+entries also refill toward full and become the preferred evictions.
+That is about 100,000 failed verifies per extra guess, rather than a
+cheap reset.
 
 Configure with `serve` flags or env vars (flag wins): `--login-failures`
 / `ROTAPASS_LOGIN_FAILURES` (default 10; 0 disables the per-user limit),
