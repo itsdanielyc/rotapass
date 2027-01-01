@@ -7,10 +7,19 @@ change the stored record format.
 ## Unreleased
 
 ### Changed
+- Docs: apps must save a refreshed record with a compare-and-swap
+  (`UPDATE ... WHERE id = ? AND record = <record sent>`), and the rekey
+  pass must retry a write that a login got to first. Password changes
+  save the same way, new users are verified once right after insert,
+  and the rekey pass repeats until a pass changes nothing before
+  retiring. An unconditional save delayed past rotate →
+  rekey → retire could lock a user out.
 - **Record format v2** (`rpv2.`): stored records are compressed from 6,204
-  to 2,705 characters (4,617 to 1,993 raw bytes). `rpv1.` records are no
-  longer accepted. Rekey is reliable for records carried through at most
-  16 rotations since they were created, rekeyed or refreshed.
+  to 2,705 characters (4,617 to 1,993 record bytes — a 1,993-byte record
+  inside a 2,025-byte envelope, 2,705 characters as stored). `rpv1.`
+  records are no longer accepted. Rekey is reliable for records carried
+  through at most 16 rotations since they were created, rekeyed or
+  refreshed.
 - ModuleRCV is about 20x faster for rotation and for logins with old
   records (checked FFT products and cached public token data); output is
   byte-identical to the previous implementation for the same randomness.
@@ -20,7 +29,7 @@ change the stored record format.
 - Python 3.10 or newer is supported (was 3.14 only).
 
 ### Added
-- Read-only replicas (`rotapass serve --replica`): any number of replica
+- Read-only replicas (`uv run rotapass serve --replica`): any number of replica
   processes can share the primary's state file (no state lock, no
   writes). Each request stats the file and reloads it when the primary
   changed it, re-reading and hashing it at least once per
@@ -33,18 +42,23 @@ change the stored record format.
   reports `"state": "stale"` (with `"error"`) on `/v1/health`, which also
   gains a `"role"` field. See docs/keyholder.md, "Running more than one
   copy".
-- Tamper-evident key-change log (`<state>.log`): every `init`, `rotate`,
-  `retire` and `change-master-key` (HTTP or CLI) appends one HMAC-chained
-  event recording the resulting epoch/floor and path, with the head
-  recorded in the encrypted state file so truncation is detected.
-  Torn final lines are repaired on the next append (with `gap` events
-  for lost slots), and `change-master-key` verifies the old chain
-  before re-MACing it and keeps a `<state>.log.bak-<timestamp>` backup
-  next to the state backup. Read it with `rotapass log [--verify]`, the
-  one-line `log:` summary in `rotapass status`, or admin-only
-  `GET /v1/events`.
-- `rotapass change-master-key`: re-encrypts the state file under a new
-  master key (backup kept under the old key); records are unaffected.
+- Tamper-evident key-change log (`<state>.log`): every `init`, `rotate`
+  and (effective) `retire` (HTTP or CLI) appends one HMAC-chained
+  event recording the resulting epoch/floor and path — a no-op retire
+  writes no line, and gap-filling for lost slots can append several
+  lines for one operation — with the head recorded in the encrypted
+  state file so truncation is detected. Torn final lines are repaired
+  on the next append (with `gap` events for lost slots), and
+  `change-master-key` verifies the old chain before re-MACing it,
+  rewrites the whole log under the new key before replacing the state
+  file (see docs/keyholder.md, "Master key", for the crash window),
+  and keeps a `<state>.log.bak-<timestamp>` backup next to the state
+  backup only when a log file exists. Read it with
+  `uv run rotapass log [--verify]`, the one-line `log:` summary in
+  `uv run rotapass status`, or admin-only `GET /v1/events`.
+- `uv run rotapass change-master-key`: re-encrypts the state file under
+  a new master key (backup kept under the old key); records are
+  unaffected.
 - `ROTAPASS_MASTER_KEY_COMMAND`: fetch the master key from a secret
   manager (Vault, AWS, Google, Azure, 1Password) at start-up. Only one
   master-key source may be set.

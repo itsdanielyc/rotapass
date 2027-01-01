@@ -4,6 +4,18 @@ Base URL: `http://<host>:<port>` (default `http://127.0.0.1:8000`).
 All request and response bodies are JSON (`Content-Type:
 application/json`) except that binary data inside them is base64.
 
+Commands are for a POSIX shell (Linux/macOS, or Git Bash/WSL on
+Windows). In PowerShell use `curl.exe` in place of `curl`, pass JSON
+bodies from a file (`-d @body.json`) — PowerShell 5.1 mangles the
+quotes in inline native arguments — and use `$env:NAME = ...` in
+place of `export NAME=...` (see the Quick start in
+[../README.md](../README.md)). `rpv2.…` below is a placeholder for
+a real record string returned by `/v1/register` (truncated for
+readability) — use the actual record from the register response, or a
+stored record from your database, in its place. The curl examples
+read the bearer tokens from `ROTAPASS_API_TOKEN` /
+`ROTAPASS_ADMIN_TOKEN`, as set in the Quick start.
+
 ## Authentication
 
 Every endpoint except `GET /v1/health` requires
@@ -67,7 +79,8 @@ case. See [keyholder.md](keyholder.md) ("Running more than one copy").
 
 `200 {"record": "rpv2.…"}`
 Store `record` as the user's credential string. Treat it as opaque;
-length is about 2.7 KB (2,705 characters). An optional `"client"` field
+it is a 1,993-byte record inside a 2,025-byte envelope, 2,705
+characters as stored. An optional `"client"` field
 counts this attempt toward the per-client limit (see "Attempt limits"
 under `/v1/verify`); when that bucket is empty the response is `429`
 without running Argon2.
@@ -86,25 +99,40 @@ without running Argon2.
   is older than the current key epoch, or its Argon2 parameters differ
   from the configured ones). **Store the new record**, replacing the
   old one. (A changed *salt alone* does not trigger a refresh — it
-  changes the Argon2 output, so verification simply fails.)
+  changes the Argon2 output, so verification simply fails.) The
+  refresh is best-effort, though: a successful login with a stale
+  record may return no new record (`{"ok": true}` only) if the refresh
+  cannot be built — e.g. the Argon2 concurrency limit is reached or
+  the key state is changing. The stored record still works then,
+  unless it was retired meanwhile (its creation epoch is now below
+  the floor), in which case the answer is `503` instead (see below).
 - `200 {"ok": false}` — wrong password, wrong user, unparsable or
   tampered record, another user's record, a record from a different
   key holder, or a record created below the retirement floor
-  (`min_creation_epoch`). Attempts that reach verification always run
+  (`min_creation_epoch`). Only `ok:false` answers carry the
+  always-run-Argon2 timing promise: producing one always runs
   Argon2id — including a dummy hash on cheap-envelope rejections — so
   Argon2 dominates the timing, but envelope parameters and chain length
-  remain visible in timing by construction; bad records never produce a
-  5xx. (Attempts refused with `429`, below, return before Argon2 by
-  design.)
+  remain visible in timing by construction. A bad record by itself
+  therefore yields `ok:false`, never a 5xx — but a saturated server
+  answers `503` for a request before Argon2 runs, whatever record it
+  carries, and a `429` (below) likewise returns before Argon2 by
+  design; neither is an `ok:false` answer, so neither carries that
+  timing promise.
 - `429 {"error": "too many attempts"}` with `Retry-After: <seconds>` —
   the per-user failure bucket or the per-client attempt bucket is empty.
   Argon2 is not run and the record is not touched. Treat it like `503`:
   the login is neither accepted nor refused; show the user a wait
   message.
 
-On success with a stale record the service brings it to the current
-epoch with the public tokens and returns a freshly created record;
-your app does not need to do any cryptography.
+On success with a stale record the service tries to bring it to the
+current epoch with the public tokens and normally returns a freshly
+created record; your app does not need to do any cryptography. If the
+refresh cannot be built (Argon2 concurrency limit reached, or the key
+state changing), the login still succeeds with no new record and the
+stored record keeps working — unless a retire landed meanwhile made
+it dead (created below the new floor), in which case the answer is
+`503` with `Retry-After` rather than a stranded `ok:true`.
 
 **Attempt limits.** Each verify attempt reserves one token from the
 user's bucket up front (default capacity 10, refilling one token per
@@ -150,9 +178,12 @@ still come first for missing/wrong tokens).
 
 `200 {"records": […], "failed": [<indices>]}` — each record brought to
 the current epoch using only public tokens. Entries that cannot be
-moved — unparsable, an envelope epoch in the future, or a creation
-epoch below the retirement floor (`min_creation_epoch`) — are returned
-unchanged and listed in `failed` (below-floor entries are *not* moved:
+moved — unparsable, an envelope epoch in the future, an inconsistent
+creation epoch, a creation epoch below the retirement floor
+(`min_creation_epoch`), or records token application cannot move
+(parsable and live, but applying the tokens leaves them unchanged) —
+are returned unchanged and listed in `failed` (below-floor entries are
+*not* moved:
 `/v1/verify` would reject them anyway). Already-current records are
 returned unchanged and are not failures. At most 1000 records per call,
 each entry a string of at most 64 KiB (anything else is a `400` for the
@@ -200,7 +231,7 @@ gets `403`; on a read-only replica the admin token gets
 `409 {"error": "read-only replica"}`. Retiring before every stored
 record has been rekeyed locks those users out, so treat this as a
 separate, deliberate step. The
-offline equivalent is `rotapass retire --state … --before-epoch N`.
+offline equivalent is `uv run rotapass retire --state … --before-epoch N`.
 
 ### `GET /v1/events` (admin token)
 
@@ -222,7 +253,7 @@ failing the request. This works on a read-only replica too (it reads
 and verifies the log the primary wrote; replicas never write it).
 Events contain no
 secrets, tokens or user data. The offline equivalent is
-`rotapass log --state … --verify`. See `docs/keyholder.md`
+`uv run rotapass log --state … --verify`. See `docs/keyholder.md`
 ("Key-change log") for the exact `mac` construction.
 
 ### `GET /v1/tokens`
@@ -235,23 +266,25 @@ rotation tokens, e.g. for audits. Token *i* moves records from epoch
 
 ```sh
 BASE=http://127.0.0.1:8000
-API="replace-with-your-api-token"
-ADMIN="replace-with-your-admin-token"
+# Tokens come from the environment, as set in the Quick start:
+# ROTAPASS_API_TOKEN (app) and ROTAPASS_ADMIN_TOKEN (admin).
 
-# Register and verify
+# Register and verify. The "rpv2.…" below is a placeholder: put the
+# real record returned by the register call in its place (for apply,
+# a real stored record from your database).
 curl -s -X POST $BASE/v1/register \
-  -H "Authorization: Bearer $API" -H 'Content-Type: application/json' \
+  -H "Authorization: Bearer $ROTAPASS_API_TOKEN" -H 'Content-Type: application/json' \
   -d '{"user":"alice","password":"correct horse battery staple"}'
 
 curl -s -X POST $BASE/v1/verify \
-  -H "Authorization: Bearer $API" -H 'Content-Type: application/json' \
+  -H "Authorization: Bearer $ROTAPASS_API_TOKEN" -H 'Content-Type: application/json' \
   -d '{"user":"alice","password":"correct horse battery staple","record":"rpv2.…"}'
 
 # Rotate (admin), then apply to a batch of stored records
 curl -s -X POST $BASE/v1/rotate \
-  -H "Authorization: Bearer $ADMIN" -H 'Content-Type: application/json' -d '{}'
+  -H "Authorization: Bearer $ROTAPASS_ADMIN_TOKEN" -H 'Content-Type: application/json' -d '{}'
 curl -s -X POST $BASE/v1/apply \
-  -H "Authorization: Bearer $API" -H 'Content-Type: application/json' \
+  -H "Authorization: Bearer $ROTAPASS_API_TOKEN" -H 'Content-Type: application/json' \
   -d '{"records":["rpv2.…"]}'
 ```
 
@@ -259,9 +292,46 @@ curl -s -X POST $BASE/v1/apply \
 
 The app-side contract in every language: store one record string per
 user; on register save the returned record; on login, if verify returns
-a `record`, save it in place of the old one before responding.
+a `record`, save it in place of the old one before responding — **but
+only if the stored record is still the one you sent** (a
+compare-and-swap):
+
+```sql
+UPDATE users SET record = :new_record
+ WHERE id = :user_id AND record = :record_sent_to_verify
+```
+
+If zero rows changed, something else (usually a rekey pass) already
+replaced the record; keep that one and discard the refreshed one. An
+unconditional `UPDATE` can overwrite a newer rekeyed record with an
+older refreshed one if the save is delayed past a rotate → rekey →
+retire, locking that user out.
+
+The same applies to registration:
+
+- **Password change** (register for an existing user): save with the
+  same compare-and-swap, against the record the user had when the
+  change began. If zero rows changed, discard the new record and call
+  register again (it mints at the then-current epoch), then try again.
+- **New user:** a new row has nothing to compare against, and a record
+  minted just before a rotation but inserted after the rekey pass would
+  be retired with it. So, after inserting, and before telling the user
+  they are registered, call verify once with the password they just
+  chose and the record you stored: if it returns a refreshed `record`,
+  save that with the compare-and-swap above; if it returns
+  `{"ok": false}` (a retire landed meanwhile), register again and save
+  by compare-and-swap; on `503`, retry. (Alternatively, pause
+  registrations during the final rekey pass and the retire.)
+
+Two assumptions the rules rely on: password changes for one user do
+not run concurrently (serialize them, e.g. with a row lock), and the
+rekey pass reads current, committed rows (not a lagging read replica or
+an old snapshot).
 
 ### Node.js (fetch)
+
+Needs Node 18 or newer (for the built-in `fetch`). The snippet below
+is an ES module (save it as `.mjs`, or use `"type": "module"`).
 
 ```js
 const BASE = "http://127.0.0.1:8000";
@@ -282,13 +352,27 @@ async function kh(path, body) {
 }
 
 // Registration: store `record` in the users table.
-const { record } = await kh("/v1/register", { user: String(userId), password });
+async function register(userId, password) {
+  const { record } = await kh("/v1/register", { user: String(userId), password });
+  return record;
+}
 
 // Login: verify, and persist a refreshed record if one comes back.
-const stored = /* record string from your DB, or null */;
-const result = await kh("/v1/verify", { user: String(userId), password, record: stored });
-if (!result.ok) { /* reject login */ }
-if (result.record) { /* UPDATE users SET record = result.record WHERE id = userId */ }
+// `stored` is the record string from your DB, or null for an unknown
+// user — pass the real stored record, not a placeholder.
+async function login(userId, password, stored) {
+  const result = await kh("/v1/verify", {
+    user: String(userId),
+    password,
+    record: stored ?? null,
+  });
+  if (!result.ok) { /* reject login */ }
+  if (result.record) {
+    /* UPDATE users SET record = result.record
+         WHERE id = userId AND record = stored   -- compare-and-swap, see above */
+  }
+  return result;
+}
 ```
 
 ### PHP (curl)
@@ -323,7 +407,10 @@ $result = kh_post('/v1/verify', [
     'record' => $recordFromDb,
 ]);
 if (!($result['ok'] ?? false)) { /* reject login */ }
-if (isset($result['record'])) { /* UPDATE users SET record = … */ }
+if (isset($result['record'])) {
+    /* UPDATE users SET record = ? WHERE id = ? AND record = ?  -- compare-and-swap:
+       new record, user id, the record you sent to verify */
+}
 ```
 
 ### Go (net/http)
@@ -369,5 +456,8 @@ func verify(userID, password string, stored *string) (verifyResponse, error) {
 	return out, nil
 }
 
-// Login flow: if out.OK and out.Record != "" { /* save out.Record */ }
+// Login flow: if out.OK and out.Record != "" {
+//   UPDATE users SET record = out.Record WHERE id = userID AND record = *stored
+//   (compare-and-swap: keep a record a rekey pass wrote meanwhile)
+// }
 ```

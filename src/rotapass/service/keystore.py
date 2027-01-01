@@ -1008,8 +1008,8 @@ def change_master_key(path: Path, old_master_key: bytes, new_master_key: bytes) 
     file opens with now (found by trying both) and names the backups
     under the OLD key.  A crash (not a caught failure) between the log
     rewrite and the state replace can still leave old-key state with a
-    new-key log; recover by restoring both ``.bak`` files together
-    under the old key.
+    new-key log; recover by restoring the state ``.bak`` and, when a
+    log backup exists, the log ``.bak`` together under the old key.
 
     The existing log chain is first verified under the OLD master key
     (and its head against the state, allowing a cleanly truncated tail

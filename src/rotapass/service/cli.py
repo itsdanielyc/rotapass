@@ -201,7 +201,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_change.add_argument("--state", required=True, type=Path, help="state file path")
 
-    p_status = sub.add_parser("status", help="show epoch and token count")
+    p_status = sub.add_parser(
+        "status", help="show epoch, token count, min_creation_epoch and log summary"
+    )
     p_status.add_argument("--state", required=True, type=Path, help="state file path")
 
     p_log = sub.add_parser("log", help="show the key-change log for a state file")

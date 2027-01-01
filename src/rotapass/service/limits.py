@@ -32,10 +32,10 @@ client strings therefore buys an attacker nothing.
 
 Keys are HMAC-SHA256 digests under a random per-process key, so neither
 user ids nor client strings are retained.  Each table is bounded.  A
-bucket that is full (new, refilled to full, or refunded back to full)
-has no entry at all: entries exist only while tokens are spent or
-reservations are in flight, so spraying begins that end in a refund
-creates no lasting entries.  When a table is over its bound, eviction
+bucket that is full is dropped lazily (when next touched or evicted),
+not by a background sweep: entries otherwise exist only while tokens
+are spent or reservations are in flight, so spraying begins that end
+in a refund creates no lasting entries.  When a table is over its bound, eviction
 scans the 16 oldest entries and evicts the least valuable one: for
 buckets the one with the most tokens (after refill), for pairs an
 untrusted one before a trusted one among the 16 oldest with nothing in

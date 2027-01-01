@@ -46,25 +46,31 @@ You need three secrets, all distinct:
 
 | Secret | Where | Notes |
 | --- | --- | --- |
-| Master key | Exactly one of `ROTAPASS_MASTER_KEY` (base64, 32 bytes), `ROTAPASS_MASTER_KEY_FILE` (path to a file containing it, e.g. a Docker secret), or `ROTAPASS_MASTER_KEY_COMMAND` (a command that prints it; see "Master key" below) | Encrypts the key-holder state file. Generate with `rotapass gen-master-key`. |
+| Master key | Exactly one of `ROTAPASS_MASTER_KEY` (base64, 32 bytes), `ROTAPASS_MASTER_KEY_FILE` (path to a file containing it, e.g. a Docker secret), or `ROTAPASS_MASTER_KEY_COMMAND` (a command that prints it; see "Master key" below) | Encrypts the key-holder state file. Generate with `uv run rotapass gen-master-key`. |
 | API token | `ROTAPASS_API_TOKEN` (≥ 32 characters) | For register/verify/apply/rekey/tokens. Held by your app server. |
-| Admin token | `ROTAPASS_ADMIN_TOKEN` (≥ 32 characters, different from the API token) | For rotate/retire only. Keep it offline / in a secrets manager; the API token cannot rotate or retire. |
+| Admin token | `ROTAPASS_ADMIN_TOKEN` (≥ 32 characters, different from the API token) | For rotate, retire and `GET /v1/events` only. Keep it offline / in a secrets manager; the API token cannot rotate, retire or read events. |
+
+Host commands below use `uv run rotapass …` (after `uv sync`; bare
+`rotapass` is used only inside the Docker image).
 
 ```sh
-export ROTAPASS_MASTER_KEY="$(rotapass gen-master-key)"
-export ROTAPASS_API_TOKEN="…at least 32 random characters…"
-export ROTAPASS_ADMIN_TOKEN="…a different secret, at least 32 characters…"
+# Placeholder tokens: replace both with distinct random secrets
+# (at least 32 printable, non-space ASCII characters each).
+export ROTAPASS_MASTER_KEY="$(uv run rotapass gen-master-key)"
+export ROTAPASS_API_TOKEN="replace-with-at-least-32-random-characters"
+export ROTAPASS_ADMIN_TOKEN="replace-with-a-different-32-plus-char-secret"
 
-rotapass init --state /var/lib/rotapass/state.bin
-rotapass serve --state /var/lib/rotapass/state.bin --host 127.0.0.1 --port 8000
+uv run rotapass init --state /var/lib/rotapass/state.bin
+uv run rotapass serve --state /var/lib/rotapass/state.bin --host 127.0.0.1 --port 8000
 ```
 
 `serve` refuses to start if a token is missing or shorter than 32
 characters, contains whitespace or non-printable/non-ASCII characters,
 if the two tokens are equal, if the master key is missing, or if the
 state file cannot be decrypted with it (wrong master key or corrupt
-file). Before `serve`, check state with `rotapass status --state …`
-(prints epoch, token count and `min_creation_epoch` only). Only one
+file). Before `serve`, check state with `uv run rotapass status --state …`
+(it prints four lines: epoch, token count, `min_creation_epoch`, and a
+`log:` summary). Only one
 primary process may write a state file at a time: `serve` and the offline
 `init`/`rotate`/`retire`/`change-master-key` commands hold an interprocess lock
 (`<state>.lock`) and a second holder refuses to start. The exception is
@@ -79,24 +85,31 @@ confidential as that channel.
 ### Docker
 
 ```sh
-export ROTAPASS_API_TOKEN="…at least 32 random characters…"
-export ROTAPASS_ADMIN_TOKEN="…a different secret, at least 32 characters…"
-# Put the master key (from `rotapass gen-master-key`) in ./rotapass_master_key.txt
+# Placeholder tokens: replace both with distinct random secrets
+# (at least 32 printable, non-space ASCII characters each).
+export ROTAPASS_API_TOKEN="replace-with-at-least-32-random-characters"
+export ROTAPASS_ADMIN_TOKEN="replace-with-a-different-32-plus-char-secret"
+# Put the master key (generate on the host with
+# `uv run rotapass gen-master-key`) in ./rotapass_master_key.txt
 # and keep that file out of version control.
+docker compose run --rm keyholder rotapass init --state /data/state.bin
 docker compose up --build
 ```
+
+(Bare `rotapass` in the `docker compose run` line is right — it runs
+inside the image, where the command is on `PATH`; on the host use
+`uv run rotapass …`.)
 
 The image runs as a non-root user, keeps state in the `keyholder-state`
 volume at `/data/state.bin`, and takes the master key from
 `ROTAPASS_MASTER_KEY_FILE=/run/secrets/rotapass_master_key` (a bind-mounted secret
 file) plus `ROTAPASS_API_TOKEN` / `ROTAPASS_ADMIN_TOKEN` from the environment. The
 compose example binds port 8000 to host loopback only; put a TLS proxy
-in front if it must be reachable from elsewhere. **Initialize the state
-file once** against the same volume — for example with a one-off
-container that shares the volume and the master-key secret:
-`docker compose run --rm keyholder rotapass init --state /data/state.bin`
-— before first use. The service refuses to start against a missing
-state file rather than inventing one.
+in front if it must be reachable from elsewhere. **Initialize the
+state file once** — the `docker compose run … rotapass init` step
+above, against the same volume and master-key secret, before
+`docker compose up` and before first use. The service refuses to
+start against a missing state file rather than inventing one.
 
 ## Login attempt limits
 
@@ -157,9 +170,12 @@ multiplied by the number of instances (a shared backend can come
 later). Buckets are keyed by HMAC-SHA256 under a random per-process
 key (raw user ids and client strings are not kept) in bounded tables
 of 100,000 entries each per table (user, client, and (user, client)
-pairs). A bucket that is full has no entry at all — entries exist only
-while tokens are spent or attempts are in flight — so spraying
-attempts that end in a refund (e.g. `503`) creates no lasting entries.
+pairs). Full buckets are dropped lazily — when next touched or
+evicted — rather than by a background sweep, so a bucket that has
+refilled to full may keep its entry until then; entries otherwise
+exist only while tokens are spent or attempts are in flight. So
+spraying attempts that end in a refund (e.g. `503`) creates no
+lasting entries.
 Past the bound, eviction scans the 16 oldest entries and evicts the
 least spent bucket (the most tokens left, after refill). Pairs evict
 untrusted before trusted among the 16 oldest pairs with no attempt in
@@ -191,7 +207,10 @@ periods positive; invalid values refuse to start.
 
 The master key encrypts the state file. Set **exactly one** source: setting
 more than one of `ROTAPASS_MASTER_KEY`, `ROTAPASS_MASTER_KEY_FILE`, or
-`ROTAPASS_MASTER_KEY_COMMAND` is refused at start-up.
+`ROTAPASS_MASTER_KEY_COMMAND` is refused at start-up. Empty or
+whitespace-only values for these variables count as unset. The key
+text itself may be standard or URL-safe base64, with or without
+padding, and whitespace in it is ignored.
 
 To fetch the key from a secret manager instead of a file or environment
 variable, set `ROTAPASS_MASTER_KEY_COMMAND` to a command that prints the
@@ -199,7 +218,7 @@ base64 key to stdout. The command is split POSIX-style and run **without a
 shell**, with a 30-second timeout and stdin closed; its stderr goes to
 rotapass's stderr, and its stdout, stripped of surrounding whitespace, must
 be the base64 key. Pick one (the secret itself must be the base64 32-byte
-key, as from `rotapass gen-master-key`):
+key, as from `uv run rotapass gen-master-key`):
 
 ```sh
 # HashiCorp Vault:
@@ -230,8 +249,10 @@ the resolved path may contain only letters, digits and combining marks
 spaces and `\ / : . _ - ~ @ # $ + ' [ ] { }`, plus `( ) , ; =` when the
 path also contains a space (it is then quoted, as in
 `C:\Program Files (x86)\...`); and an argument containing any of
-`& | < > ^ % " !`, or any control, format or separator character other
-than the ASCII space and tab, is refused. Commas,
+`& | < > ^ % " !`, or any Unicode control, format, private-use,
+unassigned or surrogate character (category `C*`) or separator
+character (category `Z*`) other than the ASCII space and tab, is
+refused. Commas,
 semicolons and `=` in arguments are passed through, but `cmd.exe` treats
 them as separators, so a batch file that reads `%1`, `%2` rather than
 forwarding `%*` may see them split. Use the `.exe` when one is available;
@@ -257,15 +278,18 @@ records, so no rekey pass is needed for it:
    `ROTAPASS_NEW_MASTER_KEY_FILE`, or `ROTAPASS_NEW_MASTER_KEY_COMMAND`
    (exactly one; the same rules as above, e.g. the new key fetched with a
    secret-manager command).
-3. Run `rotapass change-master-key --state /var/lib/rotapass/state.bin`.
+3. Run `uv run rotapass change-master-key --state /var/lib/rotapass/state.bin`.
    It refuses if the new key equals the current one, and first verifies
    the key-change log under the current key (refusing, with nothing
-   changed, if it does not verify). It then writes backups of the old
-   state as `<state>.bak-<UTC timestamp>` and of the old log as
-   `<state>.log.bak-<same timestamp>` before replacing either, re-MACs
-   the log under the new key (see "Key-change log"), re-encrypts the
-   state atomically under the new key with a fresh nonce, verifies the
-   new file loads with the new key, and prints both backup paths before
+   changed, if it does not verify). It then writes a backup of the old
+   state as `<state>.bak-<UTC timestamp>` and — only when a log file
+   exists — a backup of the old log as
+   `<state>.log.bak-<same timestamp>`, before replacing either. It
+   then rewrites the whole log re-MACed under the new key (see
+   "Key-change log") *before* replacing the state file, re-encrypts
+   the state atomically under the new key with a fresh nonce, verifies
+   the new file loads with the new key, and prints the backup path(s)
+   — the log backup line only when a log backup was written — before
    exiting 0.
 4. Start the service again with **only the new key** configured as its
    master-key source. Restart every replica with the new key right
@@ -273,12 +297,14 @@ records, so no rekey pass is needed for it:
    immediately): a replica left on the old key keeps serving its old
    snapshot and reports `"state": "stale"` on `/v1/health` until it is
    restarted with the new key.
-5. Keep the `.bak` files until a restore test passes (copy them plus
+5. Keep the `.bak` file(s) until a restore test passes (copy them plus
    the old key to a spare host, start the service, and verify a known
    user), then delete them — the state backup is a full copy of the old
    state under the old key. If a crash leaves the pair mismatched
-   (old-key state, new-key log), restore **both** `.bak` files together
-   under the old key (see "Key-change log").
+   (old-key state, new-key log — possible because the log is rewritten
+   before the state file is replaced), restore the state `.bak` and,
+   when a log backup was written, the log `.bak` together under the
+   old key (see "Key-change log").
 
 ## Rotating keys
 
@@ -286,22 +312,38 @@ Planned rotation (compromise response or routine hygiene) is three
 steps, in this order:
 
 1. **Rotate.** Call `POST /v1/rotate` with the admin token (or stop the
-   service and run `rotapass rotate --state …`). The new epoch's
+   service and run `uv run rotapass rotate --state …`). The new epoch's
    state is persisted atomically **before** the endpoint responds.
 2. **Rekey every stored record.** Call `POST /v1/rekey` (API token, at
    most 1000 records per call) over the whole user table, in batches,
    and keep the `failed` indices: those records are returned unchanged
    and must be investigated (they are corrupt, from another key holder,
-   or already retired). Rekey brings each record forward with the
+   or already retired). Write each rekeyed record back with the same
+   compare-and-swap the login path uses (`UPDATE ... WHERE id = ? AND
+   record = <the record you sent>`). If zero rows changed, a login
+   saved a refreshed record meanwhile: re-read that user's record and
+   rekey it again, until the write succeeds. A record that is simply
+   overwritten, in either direction, can be left below the new floor
+   and be locked out by step 3. **Then run the pass again over the
+   whole table, and repeat until a pass changes nothing.** Rekeying a
+   record that is already current returns it unchanged, so a repeat
+   pass is cheap, and it catches password changes and registrations
+   saved with a record minted before the rotate while the pass ran.
+   New users whose insert lands after the last pass are covered by the
+   app's post-insert verify (see "Client snippets" in `docs/api.md`),
+   or pause registrations during the last pass and the retire. The
+   passes must read current, committed rows, at the epoch you are about
+   to retire to. Rekey brings each record forward with the
    public tokens and then recreates it, keylessly from the password's
    point of view, as a fresh record *created at the current epoch* —
    `/v1/apply` alone is not enough, because it leaves the creation
    epoch unchanged. Rekey also resets the accumulated update noise
    (subject to the 16-rotation age limit below).
-3. **Retire the old creation epochs.** Only once the rekey pass has
-   finished (no `failed` entries left unaccounted for), call
+3. **Retire the old creation epochs.** Only once a rekey pass has
+   changed nothing — every record written back, no `failed` entries
+   left unaccounted for — call
    `POST /v1/retire {"before_epoch": <new epoch>}` with the admin token
-   (or run `rotapass retire --state … --before-epoch <new epoch>`
+   (or run `uv run rotapass retire --state … --before-epoch <new epoch>`
    offline). Records created below that epoch are then rejected by
    `/v1/verify` and `/v1/rekey`. The floor can never decrease, and
    cannot exceed the current epoch.
@@ -421,12 +463,18 @@ routing by user id at the load balancer if that matters.
 
 Every admin operation that changes key state is recorded in an
 append-only log next to the state file, `<state>.log` (JSON Lines, one
-event per line). `init` creates it; HTTP and offline `rotate`/`retire`,
-and `change-master-key`, each append one line — but only after the state
-change they describe has persisted, so the log never claims a change
-that did not happen. (A `retire` to the current floor changes nothing
-and writes no line.) Each event has `seq` (1, 2, …), `time` (UTC
-ISO-8601), `event`, the resulting `epoch` and `min_creation_epoch`, the
+event per line). `init` creates it; HTTP and offline `rotate`/`retire`
+append their event line only after the state change they describe has
+persisted, so the log never claims a change that did not happen — plus
+a `gap` line for each missing sequence slot owed (see below), so
+gap-filling can append several lines for one operation. (A no-op
+`retire` — to the current floor — changes nothing and writes no line.)
+`change-master-key` is the exception to "append": it rewrites the
+whole log re-MACed under the new key *before* replacing the state
+file, so a crash in between can leave old-key state with a new-key
+log (see the recovery note under "Master key"). Each event has `seq`
+(1, 2, …), `time` (UTC ISO-8601), `event`, the resulting `epoch` and
+`min_creation_epoch`, the
 path (`via`: `http` or `cli`), and `mac`. No secrets, tokens or user
 data are ever written to it.
 
@@ -452,8 +500,10 @@ tell the history was rolled back. Detecting it needs the latest
 `seq`/head recorded somewhere else: monitor `GET /v1/events` and keep
 the latest `seq` and `mac` off-host, alerting if the `seq` ever goes
 backwards or an already-seen `seq` comes back with a different `mac`.
-(`rotapass status` prints only the event count, which catches a
-rollback to fewer events but not a same-length rewrite.)
+(`uv run rotapass status` prints four lines — epoch, token count,
+`min_creation_epoch`, and a `log:` line giving the event count and
+whether the chain verifies — which catches a rollback to fewer
+events but not a same-length rewrite.)
 
 If appending fails after the state change persisted (e.g. a full disk),
 the operation still succeeds and the failure is logged by the service;
@@ -469,26 +519,33 @@ its newline — "valid" here means well-formed; the mac is checked
 afterwards by verification, so a forged tail is still reported), then
 gap-fills as above. Until then, verification reports the torn line,
 and `change-master-key` refuses; run any mutating operation (e.g.
-`rotate`) first, or truncate the file to its last newline.
+`uv run rotapass rotate`) first, or truncate the file to its last
+newline.
 
 `change-master-key` first verifies the existing chain under the old
 key (and its head against the state, allowing a cleanly truncated tail
 to gap-fill) and refuses — changing nothing — if it does not verify,
 so tampered history is never re-MACed into validity. It then writes
-`<state>.bak-<timestamp>` and `<state>.log.bak-<same timestamp>`
-before rewriting the whole log re-MACed under the new master key (same
-content, plus any owed `gap` lines and the `change-master-key` event)
-and replacing the state file. A *caught* failure restores both files
-(a crash does not: see the recovery note under "Master key"), and the
-command prints both backup paths.
+`<state>.bak-<timestamp>` and — only when a log file exists —
+`<state>.log.bak-<same timestamp>`, before rewriting the whole log
+re-MACed under the new master key (same content, plus any owed `gap`
+lines and the `change-master-key` event) and then replacing the
+state file: the log rewrite lands first. A *caught* failure restores
+the state file (and the original log, if one was rewritten; a crash
+does not restore either: see the recovery note under "Master key"),
+and the command prints the backup path(s) — the log backup only when
+one was written.
 
-Read it with `rotapass log --state …`, which prints seq/time/event/
-epoch/floor/via per line (plus a warning line if the chain does not
-verify), or add `--verify` to check the chain and head against the
-state file (exit 2 with a one-line reason on failure).
-`rotapass status` also prints one `log:` line (`log: N events, chain
-OK`, or the failure). Both are read-only and can run while the service
-is up. Over HTTP, `GET /v1/events?after=<seq>&limit=<n>` (admin token)
+Read it with `uv run rotapass log --state …`, which prints a header
+row first, then seq/time/event/epoch/floor/via per event line (plus a
+warning line if the chain does not verify), or add `--verify` to
+check the chain and head against the state file (exit 2 with a
+one-line reason on failure).
+`uv run rotapass status` prints four lines (epoch, token count,
+`min_creation_epoch`, and one `log:` line — `log: N events, chain
+OK`, or the failure). Both are read-only and can run while the
+service is up. Over HTTP, `GET /v1/events?after=<seq>&limit=<n>`
+(admin token)
 returns the same events plus a `verified` flag — see `docs/api.md`.
 
 ## Backups — read this before deploying
@@ -510,10 +567,11 @@ returns the same events plus a `verified` flag — see `docs/api.md`.
   detectable locally** (see "Key-change log"): the chain and head agree
   again, so the rollback is invisible from the host alone. Record the
   latest log `seq`/head somewhere else — e.g. monitoring `GET
-  /v1/events`, or periodic off-host copies of `rotapass status` output —
-  and alert if it ever goes backwards. The same goes for restoring a
-  `change-master-key` pair: restore the state `.bak` and log `.bak`
-  together, never just one of them.
+  /v1/events`, or periodic off-host copies of `uv run rotapass status`
+  output — and alert if it ever goes backwards. The same goes for
+  restoring a `change-master-key` pair: restore the state `.bak` and,
+  when a log backup was written (the log backup is printed only
+  then), the log `.bak` together, never just one of them.
 - The state file contains the current secret in encrypted form plus all
   issued public tokens. Anyone who obtains both files gets the key
   holder, including every older epoch (see below).
@@ -572,11 +630,13 @@ and the old epochs retired (see "Rotating keys").
   test` preset exists for tests only — never use it in production) would
   weaken the offline margin if the secret ever leaked.
 - Availability, traffic analysis, and user enumeration by *your app's*
-  behaviour are out of scope. (Attempts that reach verification always
+  behaviour are out of scope. (Only `{"ok": false}` answers carry the
+  always-run-Argon2 timing promise: attempts that produce one always
   run Argon2id, including on cheap-envelope rejections, so Argon2
   dominates their timing — but envelope parameters and verification
   chain length are visible in timing by construction, and attempts
-  refused with `429` return before Argon2 by design, so do not rely on
+  refused with `429`, or answered `503` because the Argon2 concurrency
+  limit is reached, return before Argon2 by design, so do not rely on
   timing indistinguishability beyond that.)
 
 ### Lattice-estimator security level (measured)
