@@ -46,7 +46,7 @@ You need three secrets, all distinct:
 
 | Secret | Where | Notes |
 | --- | --- | --- |
-| Master key | `ROTAPASS_MASTER_KEY` (base64, 32 bytes) or `ROTAPASS_MASTER_KEY_FILE` (path to a file containing it, e.g. a Docker secret) | Encrypts the key-holder state file. Generate with `rotapass gen-master-key`. |
+| Master key | Exactly one of `ROTAPASS_MASTER_KEY` (base64, 32 bytes), `ROTAPASS_MASTER_KEY_FILE` (path to a file containing it, e.g. a Docker secret), or `ROTAPASS_MASTER_KEY_COMMAND` (a command that prints it; see "Master key" below) | Encrypts the key-holder state file. Generate with `rotapass gen-master-key`. |
 | API token | `ROTAPASS_API_TOKEN` (≥ 32 characters) | For register/verify/apply/rekey/tokens. Held by your app server. |
 | Admin token | `ROTAPASS_ADMIN_TOKEN` (≥ 32 characters, different from the API token) | For rotate/retire only. Keep it offline / in a secrets manager; the API token cannot rotate or retire. |
 
@@ -66,7 +66,7 @@ state file cannot be decrypted with it (wrong master key or corrupt
 file). Before `serve`, check state with `rotapass status --state …`
 (prints epoch, token count and `min_creation_epoch` only). Only one
 process may hold a state file at a time: `serve` and the offline
-`init`/`rotate`/`retire` commands hold an interprocess lock
+`init`/`rotate`/`retire`/`change-master-key` commands hold an interprocess lock
 (`<state>.lock`) and a second holder refuses to start.
 
 The service speaks plain HTTP. Run it on loopback or a private network,
@@ -184,6 +184,87 @@ Configure with `serve` flags or env vars (flag wins): `--login-failures`
 disables), `--client-refill-seconds` / `ROTAPASS_CLIENT_REFILL_SECONDS`
 (default 1). Capacities must be non-negative integers and refill
 periods positive; invalid values refuse to start.
+
+## Master key
+
+The master key encrypts the state file. Set **exactly one** source: setting
+more than one of `ROTAPASS_MASTER_KEY`, `ROTAPASS_MASTER_KEY_FILE`, or
+`ROTAPASS_MASTER_KEY_COMMAND` is refused at start-up.
+
+To fetch the key from a secret manager instead of a file or environment
+variable, set `ROTAPASS_MASTER_KEY_COMMAND` to a command that prints the
+base64 key to stdout. The command is split POSIX-style and run **without a
+shell**, with a 30-second timeout and stdin closed; its stderr goes to
+rotapass's stderr, and its stdout, stripped of surrounding whitespace, must
+be the base64 key. Pick one (the secret itself must be the base64 32-byte
+key, as from `rotapass gen-master-key`):
+
+```sh
+# HashiCorp Vault:
+export ROTAPASS_MASTER_KEY_COMMAND='vault kv get -field=key secret/rotapass'
+# AWS Secrets Manager:
+export ROTAPASS_MASTER_KEY_COMMAND='aws secretsmanager get-secret-value --secret-id rotapass-master-key --query SecretString --output text'
+# Google Secret Manager:
+export ROTAPASS_MASTER_KEY_COMMAND='gcloud secrets versions access latest --secret=rotapass-master-key'
+# Azure Key Vault (replace NAME with your vault name):
+export ROTAPASS_MASTER_KEY_COMMAND='az keyvault secret show --vault-name NAME --name rotapass-master-key --query value -o tsv'
+# 1Password:
+export ROTAPASS_MASTER_KEY_COMMAND='op read op://vault/rotapass/master-key'
+```
+
+On Windows the program is resolved by bare name against `PATH` with
+`PATHEXT` honoured (so `gcloud` and `az` find their `.cmd` shims). Because
+the value is split POSIX-style on every platform, a Windows path containing
+backslashes or spaces must be double-quoted inside the variable — e.g.
+`ROTAPASS_MASTER_KEY_COMMAND='"C:\Program Files\Vault\vault.exe" kv get
+-field=key secret/rotapass'`. Unquoted, `C:\tools\vault.exe` becomes
+`C:toolsvault.exe` and is not found.
+
+One Windows-only restriction: batch files (`.bat`/`.cmd`) are launched
+through `cmd.exe` even though no shell is requested, and `cmd.exe` parses
+both the program path and the arguments. So for `.bat`/`.cmd` programs:
+the resolved path may contain only letters, digits and combining marks
+(any script), ASCII
+spaces and `\ / : . _ - ~ @ # $ + ' [ ] { }`, plus `( ) , ; =` when the
+path also contains a space (it is then quoted, as in
+`C:\Program Files (x86)\...`); and an argument containing any of
+`& | < > ^ % " !`, or any control, format or separator character other
+than the ASCII space and tab, is refused. Commas,
+semicolons and `=` in arguments are passed through, but `cmd.exe` treats
+them as separators, so a batch file that reads `%1`, `%2` rather than
+forwarding `%*` may see them split. Use the `.exe` when one is available;
+`.exe` programs and POSIX programs are unaffected.
+
+The command runs at start-up only (and once per offline command), so a
+running server keeps the key it loaded in memory: putting a new value in
+the secret manager does not affect a running server — restart it to pick
+up a new key, and make sure the manager is reachable and authenticated
+from the host at start-up or the server refuses to start.
+
+Swapping the master key itself (after staff leave or a suspected leak) is
+a separate, offline operation from epoch rotation below — it changes only
+which key encrypts the state file, not epochs, secrets, tokens, or user
+records, so no rekey pass is needed for it:
+
+1. Stop the service (`change-master-key` takes the state lock and refuses
+   to run while `serve` holds it).
+2. Configure the *current* key exactly as usual, plus the *new* key under
+   the `ROTAPASS_NEW_` prefix — `ROTAPASS_NEW_MASTER_KEY`,
+   `ROTAPASS_NEW_MASTER_KEY_FILE`, or `ROTAPASS_NEW_MASTER_KEY_COMMAND`
+   (exactly one; the same rules as above, e.g. the new key fetched with a
+   secret-manager command).
+3. Run `rotapass change-master-key --state /var/lib/rotapass/state.bin`.
+   It refuses if the new key equals the current one, writes a backup of
+   the old file next to it as `<state>.bak-<UTC timestamp>` (still
+   encrypted under the old key) before replacing it, re-encrypts the
+   state atomically under the new key with a fresh nonce, verifies the
+   new file loads with the new key, and prints the backup path before
+   exiting 0.
+4. Start the service again with **only the new key** configured as its
+   master-key source.
+5. Keep the `.bak` file until a restore test passes (copy it plus the old
+   key to a spare host, start the service, and verify a known user), then
+   delete it — it is a full copy of the old state under the old key.
 
 ## Rotating keys
 
@@ -371,7 +452,7 @@ implementation.
 
 ## Configuration summary
 
-- `ROTAPASS_MASTER_KEY` / `ROTAPASS_MASTER_KEY_FILE` — master key (see above).
+- `ROTAPASS_MASTER_KEY` / `ROTAPASS_MASTER_KEY_FILE` / `ROTAPASS_MASTER_KEY_COMMAND` — master key, exactly one source (see "Master key" above; `ROTAPASS_NEW_MASTER_KEY*` are the same three with a `ROTAPASS_NEW_` prefix, for `change-master-key`).
 - `ROTAPASS_API_TOKEN`, `ROTAPASS_ADMIN_TOKEN` — bearer tokens, ≥ 32 printable
   non-space ASCII characters, distinct.
 - `serve --argon2 owasp|test` — Argon2id parameters for new/refreshed

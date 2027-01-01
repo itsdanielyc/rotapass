@@ -63,7 +63,7 @@ model. A `Dockerfile` and `docker-compose.yml` are included; CI builds the image
 and runs `scripts/smoke_test.py` against it.
 
 **Back up the state file and the master key.** Losing either means every user
-must reset their password.
+must reset their password. The master key can be swapped offline with `rotapass change-master-key` and fetched from a secret manager via `ROTAPASS_MASTER_KEY_COMMAND` (see [docs/keyholder.md](docs/keyholder.md)).
 
 ## Where this came from
 

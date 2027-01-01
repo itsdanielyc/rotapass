@@ -15,8 +15,10 @@ from .keystore import (
     Keystore,
     KeystoreError,
     acquire_state_lock,
+    change_master_key,
     generate_master_key,
     load_master_key_from_env,
+    load_new_master_key_from_env,
 )
 
 __all__ = ["main"]
@@ -153,6 +155,12 @@ def main(argv: list[str] | None = None) -> int:
     p_retire.add_argument("--state", required=True, type=Path, help="state file path")
     p_retire.add_argument("--before-epoch", required=True, type=int, help="reject creation epochs below this")
 
+    p_change = sub.add_parser(
+        "change-master-key",
+        help="re-encrypt state with a new master key (offline; service stopped)",
+    )
+    p_change.add_argument("--state", required=True, type=Path, help="state file path")
+
     p_status = sub.add_parser("status", help="show epoch and token count")
     p_status.add_argument("--state", required=True, type=Path, help="state file path")
 
@@ -194,6 +202,17 @@ def main(argv: list[str] | None = None) -> int:
             print(f"min_creation_epoch: {snap.min_creation_epoch}")
             return 0
 
+        if args.command == "change-master-key":
+            with acquire_state_lock(args.state):
+                backup = change_master_key(
+                    args.state,
+                    load_master_key_from_env(),
+                    load_new_master_key_from_env(),
+                )
+            print(f"master key changed: {args.state}")
+            print(f"backup: {backup}")
+            return 0
+
         if args.command == "serve":
             api_token, admin_token = _check_tokens()
             limit_kwargs = _serve_limit_kwargs(args)
@@ -225,7 +244,27 @@ def main(argv: list[str] | None = None) -> int:
     except OSError as exc:
         print(f"error: {exc.strerror or exc}", file=sys.stderr)
         return 2
-    except KeyboardInterrupt:
+    except KeyboardInterrupt as exc:
+        if args.command == "change-master-key":
+            # An interrupted swap must not look like success: the state was
+            # rolled back (or never replaced) and a backup may exist.
+            interrupted_backup: Path | None = getattr(exc, "backup_path", None)
+            if interrupted_backup is None:
+                candidates = list(args.state.parent.glob(f"{args.state.name}.bak-*"))
+                if candidates:
+                    try:
+                        interrupted_backup = max(candidates, key=lambda p: p.stat().st_mtime_ns)
+                    except OSError:
+                        interrupted_backup = sorted(candidates)[-1]
+            if interrupted_backup is not None:
+                print(
+                    f"error: interrupted while changing master key; "
+                    f"backup under the OLD key at {interrupted_backup}",
+                    file=sys.stderr,
+                )
+            else:
+                print("error: interrupted while changing master key", file=sys.stderr)
+            return 2
         return 0
     return 2
 

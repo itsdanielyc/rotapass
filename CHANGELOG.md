@@ -20,6 +20,11 @@ change the stored record format.
 - Python 3.10 or newer is supported (was 3.14 only).
 
 ### Added
+- `rotapass change-master-key`: re-encrypts the state file under a new
+  master key (backup kept under the old key); records are unaffected.
+- `ROTAPASS_MASTER_KEY_COMMAND`: fetch the master key from a secret
+  manager (Vault, AWS, Google, Azure, 1Password) at start-up. Only one
+  master-key source may be set.
 - Built-in login-attempt limits: per user (10 failed logins, one back per
   minute), optional per client (`client` field), `429` with
   `Retry-After`, and a lockout bypass only for clients the user has
