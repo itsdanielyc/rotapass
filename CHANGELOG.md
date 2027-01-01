@@ -10,8 +10,9 @@ change the stored record format.
 - Docs: apps must save a refreshed record with a compare-and-swap
   (`UPDATE ... WHERE id = ? AND record = <record sent>`), and the rekey
   pass must retry a write that a login got to first. Password changes
-  save the same way, and the rekey pass repeats until a pass changes
-  nothing before retiring. An unconditional save delayed past rotate →
+  save the same way, new users are verified once right after insert,
+  and the rekey pass repeats until a pass changes nothing before
+  retiring. An unconditional save delayed past rotate →
   rekey → retire could lock a user out.
 - **Record format v2** (`rpv2.`): stored records are compressed from 6,204
   to 2,705 characters (4,617 to 1,993 record bytes — a 1,993-byte record

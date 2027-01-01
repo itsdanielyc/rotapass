@@ -327,8 +327,13 @@ steps, in this order:
    and be locked out by step 3. **Then run the pass again over the
    whole table, and repeat until a pass changes nothing.** Rekeying a
    record that is already current returns it unchanged, so a repeat
-   pass is cheap, and it catches rows a registration inserted (or a
-   password change saved) with a record minted before the rotate. Rekey brings each record forward with the
+   pass is cheap, and it catches password changes and registrations
+   saved with a record minted before the rotate while the pass ran.
+   New users whose insert lands after the last pass are covered by the
+   app's post-insert verify (see "Client snippets" in `docs/api.md`),
+   or pause registrations during the last pass and the retire. The
+   passes must read current, committed rows, at the epoch you are about
+   to retire to. Rekey brings each record forward with the
    public tokens and then recreates it, keylessly from the password's
    point of view, as a fresh record *created at the current epoch* —
    `/v1/apply` alone is not enough, because it leaves the creation

@@ -313,10 +313,20 @@ The same applies to registration:
   same compare-and-swap, against the record the user had when the
   change began. If zero rows changed, discard the new record and call
   register again (it mints at the then-current epoch), then try again.
-- **New user:** insert the record before you tell the user they are
-  registered. A new row has nothing to compare against, so the rekey
-  pass itself must catch late inserts — see "Rotating keys" in
-  `docs/keyholder.md` (repeat the pass until it changes nothing).
+- **New user:** a new row has nothing to compare against, and a record
+  minted just before a rotation but inserted after the rekey pass would
+  be retired with it. So, after inserting, and before telling the user
+  they are registered, call verify once with the password they just
+  chose and the record you stored: if it returns a refreshed `record`,
+  save that with the compare-and-swap above; if it returns
+  `{"ok": false}` (a retire landed meanwhile), register again and save
+  by compare-and-swap; on `503`, retry. (Alternatively, pause
+  registrations during the final rekey pass and the retire.)
+
+Two assumptions the rules rely on: password changes for one user do
+not run concurrently (serialize them, e.g. with a row lock), and the
+rekey pass reads current, committed rows (not a lagging read replica or
+an old snapshot).
 
 ### Node.js (fetch)
 
