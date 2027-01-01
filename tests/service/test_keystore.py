@@ -539,7 +539,7 @@ def test_change_master_key_restore_failure_is_reported(tmp_path, monkeypatch):
 
     def flaky_atomic_write(path, data):
         calls["n"] += 1
-        if calls["n"] == 3:  # backup, persist, then the failing restore
+        if calls["n"] == 5:  # state backup, log backup, log rekey, persist, failing restore
             raise OSError("injected restore failure")
         return orig_atomic_write(path, data)
 
@@ -602,7 +602,7 @@ def test_change_master_key_restore_failure_before_persist_does_not_claim_new_key
 
     def flaky_atomic_write(path, data):
         calls["n"] += 1
-        if calls["n"] >= 2:  # backup succeeds; the persist and the restore both fail
+        if calls["n"] >= 3:  # both backups succeed; the log rekey and the restore both fail
             raise OSError("injected disk full")
         return orig_atomic_write(path, data)
 

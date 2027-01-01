@@ -254,17 +254,23 @@ records, so no rekey pass is needed for it:
    (exactly one; the same rules as above, e.g. the new key fetched with a
    secret-manager command).
 3. Run `rotapass change-master-key --state /var/lib/rotapass/state.bin`.
-   It refuses if the new key equals the current one, writes a backup of
-   the old file next to it as `<state>.bak-<UTC timestamp>` (still
-   encrypted under the old key) before replacing it, re-encrypts the
+   It refuses if the new key equals the current one, and first verifies
+   the key-change log under the current key (refusing, with nothing
+   changed, if it does not verify). It then writes backups of the old
+   state as `<state>.bak-<UTC timestamp>` and of the old log as
+   `<state>.log.bak-<same timestamp>` before replacing either, re-MACs
+   the log under the new key (see "Key-change log"), re-encrypts the
    state atomically under the new key with a fresh nonce, verifies the
-   new file loads with the new key, and prints the backup path before
+   new file loads with the new key, and prints both backup paths before
    exiting 0.
 4. Start the service again with **only the new key** configured as its
    master-key source.
-5. Keep the `.bak` file until a restore test passes (copy it plus the old
-   key to a spare host, start the service, and verify a known user), then
-   delete it — it is a full copy of the old state under the old key.
+5. Keep the `.bak` files until a restore test passes (copy them plus
+   the old key to a spare host, start the service, and verify a known
+   user), then delete them — the state backup is a full copy of the old
+   state under the old key. If a crash leaves the pair mismatched
+   (old-key state, new-key log), restore **both** `.bak` files together
+   under the old key (see "Key-change log").
 
 ## Rotating keys
 
@@ -336,6 +342,80 @@ rotation: each request works on one immutable snapshot of the key
 in the state file — they are still needed to bring records forward and
 to re-derive older secrets during verification/rekey.
 
+## Key-change log
+
+Every admin operation that changes key state is recorded in an
+append-only log next to the state file, `<state>.log` (JSON Lines, one
+event per line). `init` creates it; HTTP and offline `rotate`/`retire`,
+and `change-master-key`, each append one line — but only after the state
+change they describe has persisted, so the log never claims a change
+that did not happen. (A `retire` to the current floor changes nothing
+and writes no line.) Each event has `seq` (1, 2, …), `time` (UTC
+ISO-8601), `event`, the resulting `epoch` and `min_creation_epoch`, the
+path (`via`: `http` or `cli`), and `mac`. No secrets, tokens or user
+data are ever written to it.
+
+`mac` makes the log tamper-evident: it is the hex of HMAC-SHA256 under a
+log key derived from the master key with HKDF-SHA256 (no salt,
+`info=b"rotapass key-change log v1"`), over the canonical JSON of the
+other fields (sorted keys, compact separators) followed by the previous
+line's raw `mac` bytes (32 zero bytes for the first line). Editing,
+deleting or reordering a line breaks the chain. Truncating the tail is
+caught separately: the encrypted state file records the last
+`seq`/`mac`, and verification compares the log head against it. State
+files from before this log existed load as "no log yet"; their first
+post-upgrade event is seq 1 (earlier history is not reconstructed).
+Conversely, `init` refuses if a non-empty log already sits next to a
+fresh state path, and the first mutating operation on a pre-log state
+file refuses a non-empty log beside it (a stray log from elsewhere;
+move it aside — it is never adopted).
+
+**Rollback of the pair is not detectable locally.** Restoring an older
+state file *and* its matching older log together (same master key)
+yields a perfectly consistent chain and head — nothing on the host can
+tell the history was rolled back. Detecting it needs the latest
+`seq`/head recorded somewhere else: monitor `GET /v1/events` and keep
+the latest `seq` and `mac` off-host, alerting if the `seq` ever goes
+backwards or an already-seen `seq` comes back with a different `mac`.
+(`rotapass status` prints only the event count, which catches a
+rollback to fewer events but not a same-length rewrite.)
+
+If appending fails after the state change persisted (e.g. a full disk),
+the operation still succeeds and the failure is logged by the service;
+the next successful append first writes a `gap` event for each missing
+sequence slot, so the chain stays contiguous and the loss stays
+visible. A `gap` records only that events were lost: its epoch/floor
+are those of the state when the gap was written, not those of the
+missing event(s), whose content is not reconstructed. A crash
+mid-append can also tear the final line; the next append repairs it
+first (truncating a fragment that is not a complete valid line back to
+the last newline, or terminating a complete line that is only missing
+its newline — "valid" here means well-formed; the mac is checked
+afterwards by verification, so a forged tail is still reported), then
+gap-fills as above. Until then, verification reports the torn line,
+and `change-master-key` refuses; run any mutating operation (e.g.
+`rotate`) first, or truncate the file to its last newline.
+
+`change-master-key` first verifies the existing chain under the old
+key (and its head against the state, allowing a cleanly truncated tail
+to gap-fill) and refuses — changing nothing — if it does not verify,
+so tampered history is never re-MACed into validity. It then writes
+`<state>.bak-<timestamp>` and `<state>.log.bak-<same timestamp>`
+before rewriting the whole log re-MACed under the new master key (same
+content, plus any owed `gap` lines and the `change-master-key` event)
+and replacing the state file. A *caught* failure restores both files
+(a crash does not: see the recovery note under "Master key"), and the
+command prints both backup paths.
+
+Read it with `rotapass log --state …`, which prints seq/time/event/
+epoch/floor/via per line (plus a warning line if the chain does not
+verify), or add `--verify` to check the chain and head against the
+state file (exit 2 with a one-line reason on failure).
+`rotapass status` also prints one `log:` line (`log: N events, chain
+OK`, or the failure). Both are read-only and can run while the service
+is up. Over HTTP, `GET /v1/events?after=<seq>&limit=<n>` (admin token)
+returns the same events plus a `verified` flag — see `docs/api.md`.
+
 ## Backups — read this before deploying
 
 - **Losing the state file *or* the master key means every user must
@@ -348,9 +428,17 @@ to re-derive older secrets during verification/rekey.
 - Writes are atomic (temp file + fsync + rename), so a copy taken at any
   moment is either the complete old state or the complete new one.
   Still, prefer backups taken while rotation is not in flight, and
-  **test restores**: copy state + master key to a spare host, run the
-  service, and verify a known user. An untested backup is a hope, not a
-  backup.
+  **test restores**: copy state + log + master key to a spare host, run
+  the service, and verify a known user. An untested backup is a hope,
+  not a backup.
+- **Restoring an older state file and its log together is not
+  detectable locally** (see "Key-change log"): the chain and head agree
+  again, so the rollback is invisible from the host alone. Record the
+  latest log `seq`/head somewhere else — e.g. monitoring `GET
+  /v1/events`, or periodic off-host copies of `rotapass status` output —
+  and alert if it ever goes backwards. The same goes for restoring a
+  `change-master-key` pair: restore the state `.bak` and log `.bak`
+  together, never just one of them.
 - The state file contains the current secret in encrypted form plus all
   issued public tokens. Anyone who obtains both files gets the key
   holder, including every older epoch (see below).
