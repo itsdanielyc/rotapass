@@ -609,3 +609,40 @@ def test_events_cache_is_not_laundered_by_a_later_append(tmp_path):
     ks.rotate()  # a legitimate append after the tamper
     _events, verified = ks.events_after(0, 100)
     assert verified is False
+
+
+@pytest.mark.parametrize("warm", [False, True])
+def test_edit_during_verification_is_not_cached_as_verified(tmp_path, monkeypatch, warm):
+    # The attacker edits line 2 while the service is verifying (after it
+    # has read the file). The edit must not end up inside the cached prefix.
+    from rotapass.service import audit as audit_module
+    from rotapass.service.keystore import Keystore, generate_master_key
+
+    master = generate_master_key()
+    state = tmp_path / "state.bin"
+    ks = Keystore.create(state, master)
+    for _ in range(3):
+        ks.rotate()
+    if warm:
+        assert ks.events_after(0, 100)[1]
+        ks.rotate()  # a new line after the cached prefix, verified by segment
+    fired = {"done": False}
+    real_chain, real_segment = audit_module.verify_chain, audit_module.verify_segment
+
+    def tamper_then(real):
+        def wrapped(*args, **kwargs):
+            if not fired["done"]:
+                fired["done"] = True
+                _tamper_line_same_size(ks.log_path, 2)
+            return real(*args, **kwargs)
+
+        return wrapped
+
+    monkeypatch.setattr(audit_module, "verify_chain", tamper_then(real_chain))
+    monkeypatch.setattr(audit_module, "verify_segment", tamper_then(real_segment))
+    ks.events_after(0, 100)  # verifies the pre-edit snapshot
+    assert fired["done"]
+    for after in (0, 3, 4, 999):
+        assert ks.events_after(after, 100)[1] is False
+    ks.rotate()
+    assert ks.events_after(0, 100)[1] is False

@@ -664,86 +664,81 @@ class Keystore:
         return audit.log_path_for(self._path)
 
     @staticmethod
-    def _hash_prefix(path: Path, length: int) -> str | None:
-        """SHA-256 of the first ``length`` bytes of ``path``, or None if the
-        file is shorter or unreadable."""
-        h = hashlib.sha256()
-        remaining = length
-        try:
-            with open(path, "rb") as f:
-                while remaining > 0:
-                    chunk = f.read(min(remaining, 1 << 20))
-                    if not chunk:
-                        return None
-                    h.update(chunk)
-                    remaining -= len(chunk)
-        except FileNotFoundError:
-            return h.hexdigest() if length == 0 else None
-        except OSError:
-            return None
-        return h.hexdigest()
-
-    def _set_log_cache(self, seq: int, mac: str) -> None:
-        """Remember that lines 1..``seq`` verified.  The cached prefix ends
-        exactly after line ``seq`` (not at the current file size), so a line
-        appended by someone else after the verification is not covered."""
-        try:
-            data = self.log_path.read_bytes()
-        except FileNotFoundError:
-            data = b""
-        except OSError:
-            self._log_cache = None
-            return
+    def _prefix_end(data: bytes, seq: int) -> int | None:
+        """Byte offset just after line ``seq`` in ``data`` (0 for seq 0)."""
         offset = 0
         for _ in range(seq):
             nl = data.find(b"\n", offset)
             if nl < 0:
-                self._log_cache = None
-                return
+                return None
             offset = nl + 1
-        digest = hashlib.sha256(data[:offset]).hexdigest()
-        self._log_cache = _LogHeadCache(seq, mac, offset, digest)
+        return offset
 
-    def _valid_log_cache(self) -> _LogHeadCache | None:
-        """The cached verified prefix, if the file's first ``offset`` bytes
-        are still exactly the ones that were verified."""
+    def _set_log_cache(self, data: bytes, seq: int, mac: str) -> None:
+        """Remember that lines 1..``seq`` *of this very snapshot* verified:
+        the cached prefix is exactly those bytes, so neither a later
+        append nor an edit made after the snapshot was read is covered."""
+        offset = self._prefix_end(data, seq)
+        if offset is None:
+            self._log_cache = None
+            return
+        self._log_cache = _LogHeadCache(seq, mac, offset, hashlib.sha256(data[:offset]).hexdigest())
+
+    def _cache_for(self, data: bytes) -> _LogHeadCache | None:
+        """The cached verified prefix, if ``data`` still starts with exactly
+        the bytes that were verified."""
         cache = self._log_cache
-        if cache is None:
+        if cache is None or len(data) < cache.offset:
             return None
-        if self._hash_prefix(self.log_path, cache.offset) != cache.prefix_hash:
+        if hashlib.sha256(data[: cache.offset]).hexdigest() != cache.prefix_hash:
             return None
         return cache
 
     def _known_log_tail(self) -> tuple[int, str, int] | None:
         """Cached ``(seq, mac, offset)`` for planning, only when the log
-        file is exactly at the cached verified head."""
-        cache = self._valid_log_cache()
-        if cache is None:
-            return None
+        file is exactly the cached verified prefix."""
         try:
-            if self.log_path.stat().st_size != cache.offset:
-                return None
-        except OSError:
+            data = audit.read_log_bytes(self.log_path)
+        except audit.AuditError:
+            return None
+        cache = self._cache_for(data)
+        if cache is None or len(data) != cache.offset:
             return None
         return (cache.seq, cache.mac, cache.offset)
 
-    def _verify_full_locked(self) -> tuple[list[dict[str, Any]], str | None]:
-        """Full-chain verification (caller holds the lock); a chain that
-        verifies refreshes the in-memory verified head."""
+    def _verify_snapshot(self, data: bytes, after: int = 0) -> tuple[list[dict[str, Any]], str | None]:
+        """Parse and verify one snapshot of the log (caller holds the
+        lock) and return the events with ``seq > after``.  When ``data``
+        still starts with the cached verified prefix, only the lines after
+        it are mac-checked, and the prefix is parsed only if the caller
+        asked for events inside it.  A snapshot that verifies refreshes
+        the cache."""
+        cache = self._cache_for(data)
         try:
-            events = audit.read_events(self.log_path)
+            if cache is not None:
+                tail = audit.parse_events(data[cache.offset :], cache.seq + 1)
+                prefix = audit.parse_events(data[: cache.offset]) if after < cache.seq else []
+            else:
+                tail, prefix = audit.parse_events(data), []
         except audit.AuditError as exc:
             return [], str(exc)
+        base_seq, base_mac = (cache.seq, cache.mac) if cache is not None else (0, audit.ZERO_MAC_HEX)
+        wanted = [e for e in prefix + tail if int(e["seq"]) > after]
         try:
-            audit.verify_chain(events, self._master)
+            audit.verify_segment(tail, self._master, base_mac)
         except audit.AuditError as exc:
-            return events, str(exc)
-        if events:
-            self._set_log_cache(int(events[-1]["seq"]), str(events[-1]["mac"]))
-        else:
-            self._set_log_cache(0, audit.ZERO_MAC_HEX)
-        total_mac = str(events[-1]["mac"]) if events else audit.ZERO_MAC_HEX
-        return events, audit.head_reason_for(len(events), total_mac, self._log_seq, self._log_mac)
+            return wanted, str(exc)
+        total = base_seq + len(tail)
+        head_mac = str(tail[-1]["mac"]) if tail else base_mac
+        self._set_log_cache(data, total, head_mac)
+        return wanted, audit.head_reason_for(total, head_mac, self._log_seq, self._log_mac)
+
+    def _verify_full_locked(self, after: int = 0) -> tuple[list[dict[str, Any]], str | None]:
+        try:
+            data = audit.read_log_bytes(self.log_path)
+        except audit.AuditError as exc:
+            return [], str(exc)
+        return self._verify_snapshot(data, after)
 
     def verify_key_change_log(self) -> tuple[list[dict[str, Any]], str | None]:
         """``(events, reason)`` for the whole log; ``reason`` is None iff
@@ -753,50 +748,13 @@ class Keystore:
 
     def events_after(self, after: int, limit: int) -> tuple[list[dict[str, Any]], bool]:
         """Events with ``seq > after`` (at most ``limit``) and whether the
-        whole log verifies against this state (chain + head).  Lines up
-        to the in-memory verified head are not re-mac'd; only lines
-        after it are, re-verifying from scratch when the file shrank or
-        the head line changed."""
+        whole log verifies against this state (chain + head).  The file is
+        read once; events, mac checks and the cached prefix all come from
+        that one snapshot, and lines inside the still-identical verified
+        prefix are not re-mac'd."""
         with self._lock:
-            cache = self._valid_log_cache()
-            if cache is not None and after >= cache.seq:
-                try:
-                    new_events = audit.read_events_from(self.log_path, cache.offset, cache.seq + 1)
-                except audit.AuditError:
-                    return [], False
-                try:
-                    audit.verify_segment(new_events, self._master, cache.mac)
-                except audit.AuditError:
-                    return [e for e in new_events if int(e["seq"]) > after][:limit], False
-                if new_events:
-                    self._set_log_cache(int(new_events[-1]["seq"]), str(new_events[-1]["mac"]))
-                total_mac = str(new_events[-1]["mac"]) if new_events else cache.mac
-                reason = audit.head_reason_for(
-                    cache.seq + len(new_events), total_mac, self._log_seq, self._log_mac
-                )
-                return [e for e in new_events if int(e["seq"]) > after][:limit], reason is None
-            if cache is not None and cache.seq > 0:
-                # Requested range starts inside the verified prefix: parse
-                # the file (no mac work for the prefix, whose identity is
-                # pinned by the cached head seq/mac) and mac-check only
-                # the lines after the cached head.
-                try:
-                    all_events = audit.read_events(self.log_path)
-                except audit.AuditError:
-                    return [], False
-                if len(all_events) >= cache.seq and str(all_events[cache.seq - 1]["mac"]) == cache.mac:
-                    tail = all_events[cache.seq :]
-                    try:
-                        audit.verify_segment(tail, self._master, cache.mac)
-                    except audit.AuditError:
-                        return [e for e in all_events if int(e["seq"]) > after][:limit], False
-                    if tail:
-                        self._set_log_cache(int(tail[-1]["seq"]), str(tail[-1]["mac"]))
-                    total_mac = str(all_events[-1]["mac"]) if all_events else cache.mac
-                    reason = audit.head_reason_for(len(all_events), total_mac, self._log_seq, self._log_mac)
-                    return [e for e in all_events if int(e["seq"]) > after][:limit], reason is None
-            events, reason = self._verify_full_locked()
-            return [e for e in events if int(e["seq"]) > after][:limit], reason is None
+            events, reason = self._verify_full_locked(after)
+            return events[:limit], reason is None
 
     def _plan_log_lines(
         self,

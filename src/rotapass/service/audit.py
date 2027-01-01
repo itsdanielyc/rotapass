@@ -358,46 +358,21 @@ def _validate_event(obj: object, pos: int) -> dict[str, Any]:
     return _ordered({name: obj[name] for name in _CONTENT_FIELDS}, mac)
 
 
-def read_events(path: Path) -> list[dict[str, Any]]:
-    """All events in the log at ``path`` ([] when missing), validated
-    field-by-field; raises :class:`AuditError` (one line) otherwise."""
+def read_log_bytes(path: Path) -> bytes:
+    """The whole log file (b"" when missing); one read, so callers can
+    parse, verify and hash the very same bytes."""
     try:
-        data = path.read_bytes()
+        return path.read_bytes()
     except FileNotFoundError:
-        return []
+        return b""
     except OSError as exc:
         raise AuditError(f"cannot read key-change log: {exc.strerror or exc}") from exc
-    try:
-        text = data.decode("utf-8")
-    except UnicodeDecodeError:
-        raise AuditError("key-change log is not valid UTF-8") from None
-    events: list[dict[str, Any]] = []
-    for pos, line in enumerate(text.splitlines(), start=1):
-        if not line.strip():
-            raise AuditError(f"line {pos}: empty line")
-        try:
-            obj = json.loads(line)
-        except (ValueError, RecursionError):
-            raise AuditError(f"line {pos}: invalid JSON") from None
-        events.append(_validate_event(obj, pos))
-    if text and not text.endswith("\n") and events:
-        raise AuditError(f"line {len(events)}: unterminated line")
-    return events
 
 
-def read_events_from(path: Path, offset: int, start_seq: int) -> list[dict[str, Any]]:
-    """Events from byte ``offset`` to EOF, expected to start at
-    ``start_seq`` (the already-verified cached head is not re-read)."""
-    try:
-        with open(path, "rb") as f:
-            f.seek(offset)
-            data = f.read()
-    except FileNotFoundError:
-        if offset == 0:
-            return []
-        raise AuditError("cannot read key-change log: file missing") from None
-    except OSError as exc:
-        raise AuditError(f"cannot read key-change log: {exc.strerror or exc}") from exc
+def parse_events(data: bytes, start_seq: int = 1) -> list[dict[str, Any]]:
+    """Events in ``data`` (log bytes starting at a line boundary), expected
+    to start at ``start_seq``; validated field-by-field, raising
+    :class:`AuditError` (one line) otherwise."""
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError:
@@ -415,6 +390,19 @@ def read_events_from(path: Path, offset: int, start_seq: int) -> list[dict[str, 
     if text and not text.endswith("\n") and events:
         raise AuditError(f"line {len(events) + start_seq - 1}: unterminated line")
     return events
+
+
+def read_events(path: Path) -> list[dict[str, Any]]:
+    """All events in the log at ``path`` ([] when missing)."""
+    return parse_events(read_log_bytes(path))
+
+
+def read_events_from(path: Path, offset: int, start_seq: int) -> list[dict[str, Any]]:
+    """Events from byte ``offset`` to EOF, expected to start at ``start_seq``."""
+    data = read_log_bytes(path)
+    if offset and len(data) < offset:
+        raise AuditError("cannot read key-change log: file shorter than expected")
+    return parse_events(data[offset:], start_seq)
 
 
 def verify_chain(events: list[dict[str, Any]], master_key: bytes) -> None:
