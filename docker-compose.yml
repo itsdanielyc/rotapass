@@ -8,6 +8,11 @@
 #   export ROTAPASS_ADMIN_TOKEN="...a different secret, at least 32 characters..."
 #   docker compose run --rm keyholder rotapass init --state /data/state.bin
 #   docker compose up --build
+#
+# Alternative to the master-key file secret below: set
+# ROTAPASS_MASTER_KEY_COMMAND to a command that prints the key (e.g. a
+# secret-manager CLI; see docs/keyholder.md) instead of
+# ROTAPASS_MASTER_KEY_FILE. Set only one master-key source.
 
 services:
   keyholder:

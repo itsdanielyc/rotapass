@@ -5,6 +5,8 @@ from __future__ import annotations
 import base64
 import json
 import os
+import shlex
+import sys
 from pathlib import Path
 
 import pytest
@@ -19,6 +21,7 @@ from rotapass.service.keystore import (
     decode_master_key,
     generate_master_key,
     load_master_key_from_env,
+    load_new_master_key_from_env,
 )
 
 
@@ -118,13 +121,18 @@ def test_master_key_decoding_and_env(tmp_path):
     key_file = tmp_path / "master.key"
     key_file.write_text(text)
     assert load_master_key_from_env({"ROTAPASS_MASTER_KEY_FILE": str(key_file)}) == master
-    # File takes precedence over the env var (Docker secrets style).
+    # More than one source set is an ambiguity foot-gun: refuse, naming both.
     other = generate_master_key()
     env = {
         "ROTAPASS_MASTER_KEY_FILE": str(key_file),
         "ROTAPASS_MASTER_KEY": base64.b64encode(other).decode(),
     }
-    assert load_master_key_from_env(env) == master
+    with pytest.raises(KeystoreError) as excinfo:
+        load_master_key_from_env(env)
+    assert "ROTAPASS_MASTER_KEY_FILE" in str(excinfo.value)
+    assert "ROTAPASS_MASTER_KEY" in str(excinfo.value)
+    assert base64.b64encode(master).decode() not in str(excinfo.value)
+    assert base64.b64encode(other).decode() not in str(excinfo.value)
     assert load_master_key_from_env({"ROTAPASS_MASTER_KEY": base64.b64encode(other).decode()}) == other
     with pytest.raises(KeystoreError):
         load_master_key_from_env({})
@@ -224,3 +232,122 @@ def test_state_lock_refuses_second_holder(tmp_path, monkeypatch):
         pass
     assert cli_main(["rotate", "--state", str(state)]) == 0
     assert Keystore.load(state, master).epoch == 1
+
+
+def _python_command(code: str) -> str:
+    """A ROTAPASS_*_KEY_COMMAND value that runs `code` with this interpreter.
+
+    Quoted for POSIX ``shlex.split`` so it also works on Windows when the
+    interpreter path contains spaces.
+    """
+    return f"{shlex.quote(sys.executable)} -c {shlex.quote(code)}"
+
+
+def test_master_key_command_success(tmp_path, capfd):
+    master = generate_master_key()
+    text = base64.b64encode(master).decode()
+    code = f"import sys; print('fetch-marker', file=sys.stderr); print({text!r})"
+    env = {"ROTAPASS_MASTER_KEY_COMMAND": _python_command(code)}
+    assert load_master_key_from_env(env) == master
+    # The child's stderr is passed through to ours.
+    assert "fetch-marker" in capfd.readouterr().err
+
+
+def test_master_key_command_nonzero_exit_does_not_leak_stdout():
+    master = generate_master_key()
+    text = base64.b64encode(master).decode()
+    code = f"import sys; print({text!r}); sys.exit(3)"
+    env = {"ROTAPASS_MASTER_KEY_COMMAND": _python_command(code)}
+    with pytest.raises(KeystoreError) as excinfo:
+        load_master_key_from_env(env)
+    assert text not in str(excinfo.value)
+    assert "ROTAPASS_MASTER_KEY_COMMAND" in str(excinfo.value)
+
+
+def test_master_key_command_timeout():
+    code = "import time; time.sleep(10)"
+    env = {"ROTAPASS_MASTER_KEY_COMMAND": _python_command(code)}
+    with pytest.raises(KeystoreError, match="timed out"):
+        load_master_key_from_env(env, command_timeout=0.5)
+
+
+def test_master_key_command_empty_output():
+    env = {"ROTAPASS_MASTER_KEY_COMMAND": _python_command("pass")}
+    with pytest.raises(KeystoreError, match="empty"):
+        load_master_key_from_env(env)
+
+
+def test_master_key_command_invalid_base64_does_not_leak_stdout():
+    sentinel = "not-valid-base64-!!!"
+    env = {"ROTAPASS_MASTER_KEY_COMMAND": _python_command(f"print({sentinel!r})")}
+    with pytest.raises(KeystoreError) as excinfo:
+        load_master_key_from_env(env)
+    assert sentinel not in str(excinfo.value)
+    assert "base64" in str(excinfo.value)
+    assert "ROTAPASS_MASTER_KEY_COMMAND" in str(excinfo.value)
+
+
+def test_master_key_command_wrong_length_does_not_leak_stdout():
+    short_text = base64.b64encode(b"short").decode()
+    env = {"ROTAPASS_MASTER_KEY_COMMAND": _python_command(f"print({short_text!r})")}
+    with pytest.raises(KeystoreError) as excinfo:
+        load_master_key_from_env(env)
+    assert short_text not in str(excinfo.value)
+    assert "ROTAPASS_MASTER_KEY_COMMAND" in str(excinfo.value)
+
+
+def test_master_key_command_missing_program():
+    env = {"ROTAPASS_MASTER_KEY_COMMAND": "rotapass-no-such-program-xyzzy"}
+    with pytest.raises(KeystoreError) as excinfo:
+        load_master_key_from_env(env)
+    assert "ROTAPASS_MASTER_KEY_COMMAND" in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "names",
+    [
+        ("ROTAPASS_MASTER_KEY_FILE", "ROTAPASS_MASTER_KEY"),
+        ("ROTAPASS_MASTER_KEY_FILE", "ROTAPASS_MASTER_KEY_COMMAND"),
+        ("ROTAPASS_MASTER_KEY_COMMAND", "ROTAPASS_MASTER_KEY"),
+        ("ROTAPASS_MASTER_KEY_FILE", "ROTAPASS_MASTER_KEY_COMMAND", "ROTAPASS_MASTER_KEY"),
+    ],
+)
+def test_master_key_multiple_sources_refused(tmp_path, names):
+    master = generate_master_key()
+    text = base64.b64encode(master).decode()
+    key_file = tmp_path / "master.key"
+    key_file.write_text(text)
+    values = {
+        "ROTAPASS_MASTER_KEY_FILE": str(key_file),
+        "ROTAPASS_MASTER_KEY_COMMAND": _python_command(f"print({text!r})"),
+        "ROTAPASS_MASTER_KEY": text,
+    }
+    env = {name: values[name] for name in names}
+    with pytest.raises(KeystoreError) as excinfo:
+        load_master_key_from_env(env)
+    for name in names:
+        assert name in str(excinfo.value)
+    assert text not in str(excinfo.value)
+
+
+def test_new_master_key_from_env_command_file_and_plain(tmp_path):
+    master = generate_master_key()
+    text = base64.b64encode(master).decode()
+    assert load_new_master_key_from_env({"ROTAPASS_NEW_MASTER_KEY": text}) == master
+    key_file = tmp_path / "new.key"
+    key_file.write_text(text)
+    assert load_new_master_key_from_env({"ROTAPASS_NEW_MASTER_KEY_FILE": str(key_file)}) == master
+    code = f"print({text!r})"
+    assert load_new_master_key_from_env({"ROTAPASS_NEW_MASTER_KEY_COMMAND": _python_command(code)}) == master
+    with pytest.raises(KeystoreError) as excinfo:
+        load_new_master_key_from_env(
+            {
+                "ROTAPASS_NEW_MASTER_KEY": text,
+                "ROTAPASS_NEW_MASTER_KEY_COMMAND": _python_command(code),
+            }
+        )
+    assert "ROTAPASS_NEW_MASTER_KEY" in str(excinfo.value)
+    assert "ROTAPASS_NEW_MASTER_KEY_COMMAND" in str(excinfo.value)
+    assert text not in str(excinfo.value)
+    with pytest.raises(KeystoreError):
+        load_new_master_key_from_env({})

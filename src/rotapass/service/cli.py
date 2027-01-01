@@ -15,8 +15,10 @@ from .keystore import (
     Keystore,
     KeystoreError,
     acquire_state_lock,
+    change_master_key,
     generate_master_key,
     load_master_key_from_env,
+    load_new_master_key_from_env,
 )
 
 __all__ = ["main"]
@@ -153,6 +155,12 @@ def main(argv: list[str] | None = None) -> int:
     p_retire.add_argument("--state", required=True, type=Path, help="state file path")
     p_retire.add_argument("--before-epoch", required=True, type=int, help="reject creation epochs below this")
 
+    p_change = sub.add_parser(
+        "change-master-key",
+        help="re-encrypt state with a new master key (offline; service stopped)",
+    )
+    p_change.add_argument("--state", required=True, type=Path, help="state file path")
+
     p_status = sub.add_parser("status", help="show epoch and token count")
     p_status.add_argument("--state", required=True, type=Path, help="state file path")
 
@@ -192,6 +200,17 @@ def main(argv: list[str] | None = None) -> int:
                 snap = ks.retire(args.before_epoch)
             print(f"epoch: {snap.epoch}")
             print(f"min_creation_epoch: {snap.min_creation_epoch}")
+            return 0
+
+        if args.command == "change-master-key":
+            with acquire_state_lock(args.state):
+                backup = change_master_key(
+                    args.state,
+                    load_master_key_from_env(),
+                    load_new_master_key_from_env(),
+                )
+            print(f"master key changed: {args.state}")
+            print(f"backup: {backup}")
             return 0
 
         if args.command == "serve":
