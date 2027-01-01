@@ -246,3 +246,84 @@ def test_state_huge_epoch_integer_raises_keystore_error(tmp_path):
     _write_state(state, master, text)
     with pytest.raises(KeystoreError):
         Keystore.load(state, master)
+
+
+@pytest.mark.parametrize("position", [0, 1, 2])
+def test_state_foreign_token_rejected_in_every_position(tmp_path, position):
+    master = generate_master_key()
+    state = tmp_path / "state.bin"
+    ks = Keystore.create(state, master)
+    other = Keystore.create(tmp_path / "other.bin", generate_master_key())
+    for _ in range(3):
+        ks.rotate()
+        other.rotate()
+    assert Keystore.load(state, master).epoch == 3
+    tokens = list(ks.current_key.issued_tokens)
+    tokens[position] = other.current_key.issued_tokens[position]  # same epoch header, other chain
+    _write_state(
+        state,
+        master,
+        _state_obj(ks.current_key, tokens=[base64.b64encode(t).decode("ascii") for t in tokens]),
+    )
+    with pytest.raises(KeystoreError):
+        Keystore.load(state, master)
+
+
+def test_state_deeply_nested_json_raises_keystore_error(tmp_path):
+    master = generate_master_key()
+    state = tmp_path / "state.bin"
+    Keystore.create(state, master)
+    _write_state(state, master, "[" * 100_000 + "]" * 100_000)
+    with pytest.raises(KeystoreError):
+        Keystore.load(state, master)
+
+
+def _rotate_every_time(svc):
+    return lambda: svc.ks.rotate()
+
+
+def test_register_answers_503_when_rotations_keep_landing(svc, monkeypatch):
+    real = app_module.encode_envelope
+    fire = _rotate_every_time(svc)
+
+    def hooked(*a, **k):
+        out = real(*a, **k)
+        fire()
+        return out
+
+    monkeypatch.setattr(app_module, "encode_envelope", hooked)
+    r = svc.client.post("/v1/register", json={"user": "alice", "password": "pw"}, headers=API_HEADERS)
+    assert r.status_code == 503
+    assert r.headers["Retry-After"] == "1"
+
+
+def test_rekey_answers_503_when_rotations_keep_landing(svc, monkeypatch):
+    rec = register(svc.client, "alice", "pw")
+    real = app_module._rekey_envelopes
+    fire = _rotate_every_time(svc)
+
+    def hooked(records, snap):
+        out = real(records, snap)
+        fire()
+        return out
+
+    monkeypatch.setattr(app_module, "_rekey_envelopes", hooked)
+    r = svc.client.post("/v1/rekey", json={"records": [rec]}, headers=API_HEADERS)
+    assert r.status_code == 503
+    assert r.headers["Retry-After"] == "1"
+
+
+def test_apply_answers_503_when_rotations_keep_landing(svc, monkeypatch):
+    rec = register(svc.client, "alice", "pw")
+    real = app_module.apply_tokens_to_envelopes
+    fire = _rotate_every_time(svc)
+
+    def hooked(records, tokens, target_epoch):
+        out = real(records, tokens, target_epoch)
+        fire()
+        return out
+
+    monkeypatch.setattr(app_module, "apply_tokens_to_envelopes", hooked)
+    r = svc.client.post("/v1/apply", json={"records": [rec]}, headers=API_HEADERS)
+    assert r.status_code == 503
+    assert r.headers["Retry-After"] == "1"

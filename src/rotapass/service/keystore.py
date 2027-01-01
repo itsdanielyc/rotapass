@@ -346,10 +346,11 @@ class Keystore:
             raise KeystoreError("cannot decrypt state file: wrong master key or corrupt state file") from exc
         try:
             obj = json.loads(plaintext.decode("utf-8"))
-        except ValueError as exc:
-            # Covers UnicodeDecodeError, JSONDecodeError, and oversized
+        except (ValueError, RecursionError) as exc:
+            # Covers UnicodeDecodeError, JSONDecodeError, oversized
             # integers (a thousands-of-digits epoch is a plain ValueError
-            # from the int-digit limit on newer Pythons).
+            # from the int-digit limit on newer Pythons) and absurdly deep
+            # nesting (RecursionError).
             raise KeystoreError("state file plaintext is corrupt (not JSON)") from exc
         if not isinstance(obj, dict):
             raise KeystoreError("state file has an unsupported format")
