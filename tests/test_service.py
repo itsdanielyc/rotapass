@@ -1,4 +1,4 @@
-"""Tests for the rpv-keyholder HTTP service, envelope and keystore."""
+"""Tests for the rotapass HTTP service, envelope and keystore."""
 
 from __future__ import annotations
 
@@ -15,17 +15,17 @@ from types import SimpleNamespace
 import pytest
 from starlette.testclient import TestClient
 
-from rpv.candidates.mrcv import ModuleRCV
-from rpv.hashing import TEST_ONLY, Argon2Params
-from rpv.service import app as app_module
-from rpv.service.app import ApiError, _ArgonLimiter, create_app
-from rpv.service.cli import main as cli_main
-from rpv.service.envelope import (
+from rotapass.mrcv import ModuleRCV
+from rotapass.hashing import TEST_ONLY, Argon2Params
+from rotapass.service import app as app_module
+from rotapass.service.app import ApiError, _ArgonLimiter, create_app
+from rotapass.service.cli import main as cli_main
+from rotapass.service.envelope import (
     apply_tokens_to_envelope,
     decode_envelope,
     encode_envelope,
 )
-from rpv.service.keystore import (
+from rotapass.service.keystore import (
     Keystore,
     KeystoreError,
     acquire_state_lock,
@@ -234,7 +234,7 @@ def test_atomic_write_replaces_and_cleans_up(tmp_path):
     atomic_write(target, b"one")
     atomic_write(target, b"two-two")
     assert target.read_bytes() == b"two-two"
-    assert list(tmp_path.glob(".rpv-state-*")) == []
+    assert list(tmp_path.glob(".rotapass-state-*")) == []
 
 
 def test_atomic_write_failure_leaves_original(tmp_path, monkeypatch):
@@ -249,7 +249,7 @@ def test_atomic_write_failure_leaves_original(tmp_path, monkeypatch):
         atomic_write(target, b"new content")
     monkeypatch.undo()
     assert target.read_bytes() == b"original"
-    assert list(tmp_path.glob(".rpv-state-*")) == []
+    assert list(tmp_path.glob(".rotapass-state-*")) == []
 
 
 def test_rotate_persist_failure_keeps_old_epoch(tmp_path, monkeypatch):
@@ -283,24 +283,24 @@ def test_master_key_decoding_and_env(tmp_path):
     key_file = tmp_path / "master.key"
     key_file.write_text(text)
     assert (
-        load_master_key_from_env({"RPV_MASTER_KEY_FILE": str(key_file)})
+        load_master_key_from_env({"ROTAPASS_MASTER_KEY_FILE": str(key_file)})
         == master
     )
     # File takes precedence over the env var (Docker secrets style).
     other = generate_master_key()
     env = {
-        "RPV_MASTER_KEY_FILE": str(key_file),
-        "RPV_MASTER_KEY": base64.b64encode(other).decode(),
+        "ROTAPASS_MASTER_KEY_FILE": str(key_file),
+        "ROTAPASS_MASTER_KEY": base64.b64encode(other).decode(),
     }
     assert load_master_key_from_env(env) == master
     assert (
-        load_master_key_from_env({"RPV_MASTER_KEY": base64.b64encode(other).decode()})
+        load_master_key_from_env({"ROTAPASS_MASTER_KEY": base64.b64encode(other).decode()})
         == other
     )
     with pytest.raises(KeystoreError):
         load_master_key_from_env({})
     with pytest.raises(KeystoreError):
-        load_master_key_from_env({"RPV_MASTER_KEY_FILE": str(tmp_path / "nope")})
+        load_master_key_from_env({"ROTAPASS_MASTER_KEY_FILE": str(tmp_path / "nope")})
 
 
 def test_mrcv_resume_continues_chain():
@@ -810,7 +810,7 @@ def test_cli_gen_init_status_rotate(tmp_path, monkeypatch, capsys):
     assert len(decode_master_key(printed_key)) == 32
 
     master_text = base64.b64encode(generate_master_key()).decode()
-    monkeypatch.setenv("RPV_MASTER_KEY", master_text)
+    monkeypatch.setenv("ROTAPASS_MASTER_KEY", master_text)
     state = tmp_path / "cli-state.bin"
     assert cli_main(["init", "--state", str(state)]) == 0
     assert state.exists()
@@ -834,12 +834,12 @@ def test_cli_gen_init_status_rotate(tmp_path, monkeypatch, capsys):
 def test_cli_serve_refuses_bad_config(tmp_path, monkeypatch):
     state = tmp_path / "s.bin"
     Keystore.create(state, generate_master_key())
-    monkeypatch.setenv("RPV_MASTER_KEY", base64.b64encode(generate_master_key()).decode())
-    monkeypatch.delenv("RPV_API_TOKEN", raising=False)
-    monkeypatch.delenv("RPV_ADMIN_TOKEN", raising=False)
+    monkeypatch.setenv("ROTAPASS_MASTER_KEY", base64.b64encode(generate_master_key()).decode())
+    monkeypatch.delenv("ROTAPASS_API_TOKEN", raising=False)
+    monkeypatch.delenv("ROTAPASS_ADMIN_TOKEN", raising=False)
     assert cli_main(["serve", "--state", str(state)]) != 0
-    monkeypatch.setenv("RPV_API_TOKEN", API_TOKEN)
-    monkeypatch.setenv("RPV_ADMIN_TOKEN", ADMIN_TOKEN)
+    monkeypatch.setenv("ROTAPASS_API_TOKEN", API_TOKEN)
+    monkeypatch.setenv("ROTAPASS_ADMIN_TOKEN", ADMIN_TOKEN)
     # Wrong master key (state was created with a different one): refuse.
     assert cli_main(["serve", "--state", str(state)]) != 0
     assert cli_main(["status", "--state", str(state)]) != 0
@@ -848,8 +848,8 @@ def test_cli_serve_refuses_bad_config(tmp_path, monkeypatch):
 def test_cli_status_and_rotate_need_master_key(tmp_path, monkeypatch):
     state = tmp_path / "s.bin"
     Keystore.create(state, generate_master_key())
-    monkeypatch.delenv("RPV_MASTER_KEY", raising=False)
-    monkeypatch.delenv("RPV_MASTER_KEY_FILE", raising=False)
+    monkeypatch.delenv("ROTAPASS_MASTER_KEY", raising=False)
+    monkeypatch.delenv("ROTAPASS_MASTER_KEY_FILE", raising=False)
     assert cli_main(["status", "--state", str(state)]) != 0
     assert cli_main(["rotate", "--state", str(state)]) != 0
 
@@ -1084,9 +1084,9 @@ def test_create_app_rejects_tokens_with_space_or_non_ascii(tmp_path):
 def test_cli_serve_rejects_token_with_space(tmp_path, monkeypatch):
     state = tmp_path / "s.bin"
     Keystore.create(state, generate_master_key())
-    monkeypatch.setenv("RPV_MASTER_KEY", base64.b64encode(generate_master_key()).decode())
-    monkeypatch.setenv("RPV_API_TOKEN", "has a space " + "a" * 32)
-    monkeypatch.setenv("RPV_ADMIN_TOKEN", ADMIN_TOKEN)
+    monkeypatch.setenv("ROTAPASS_MASTER_KEY", base64.b64encode(generate_master_key()).decode())
+    monkeypatch.setenv("ROTAPASS_API_TOKEN", "has a space " + "a" * 32)
+    monkeypatch.setenv("ROTAPASS_ADMIN_TOKEN", ADMIN_TOKEN)
     assert cli_main(["serve", "--state", str(state)]) != 0
 
 
@@ -1095,7 +1095,7 @@ def test_cli_serve_rejects_token_with_space(tmp_path, monkeypatch):
 
 def test_cli_retire_and_status(tmp_path, monkeypatch, capsys):
     master_text = base64.b64encode(generate_master_key()).decode()
-    monkeypatch.setenv("RPV_MASTER_KEY", master_text)
+    monkeypatch.setenv("ROTAPASS_MASTER_KEY", master_text)
     state = tmp_path / "cli-state.bin"
     assert cli_main(["init", "--state", str(state)]) == 0
     assert cli_main(["rotate", "--state", str(state)]) == 0
@@ -1120,7 +1120,7 @@ def test_state_lock_refuses_second_holder(tmp_path, monkeypatch):
         assert lock_path.exists()
         with pytest.raises(KeystoreError, match="locked"):
             acquire_state_lock(state)
-        monkeypatch.setenv("RPV_MASTER_KEY", base64.b64encode(master).decode())
+        monkeypatch.setenv("ROTAPASS_MASTER_KEY", base64.b64encode(master).decode())
         # Offline mutating commands refuse while the lock is held.
         assert cli_main(["rotate", "--state", str(state)]) != 0
         assert cli_main(["retire", "--state", str(state), "--before-epoch", "0"]) != 0
@@ -1146,7 +1146,7 @@ def test_envelope_params_below_argon2_lane_minimum_fail_closed(svc, m, p):
 
 
 def test_create_app_rejects_unusable_argon_params(tmp_path):
-    from rpv.hashing import Argon2Params
+    from rotapass.hashing import Argon2Params
 
     with pytest.raises(ValueError):
         make_service(tmp_path, params=Argon2Params(time_cost=1, memory_kib=8, parallelism=8))
@@ -1165,7 +1165,7 @@ def test_retire_floor_uses_creation_epoch_not_envelope_epoch(svc):
 
 def test_register_snapshot_taken_after_hashing(svc, monkeypatch):
     # A retire that lands while Argon2 runs must not yield an already-retired record.
-    import rpv.service.app as app_mod
+    import rotapass.service.app as app_mod
 
     real = app_mod.argon2id_hash
     state = {"done": False}
@@ -1198,7 +1198,7 @@ def _rotate_and_retire_once(svc):
 
 
 def _hook_argon(monkeypatch, call_index, action):
-    import rpv.service.app as app_mod
+    import rotapass.service.app as app_mod
 
     real = app_mod.argon2id_hash
     calls = {"n": 0}
@@ -1214,7 +1214,7 @@ def _hook_argon(monkeypatch, call_index, action):
 
 
 def test_params_refresh_respects_retire_during_fresh_hash(tmp_path, monkeypatch):
-    from rpv.hashing import Argon2Params
+    from rotapass.hashing import Argon2Params
 
     old = make_service(tmp_path, name="s.bin", params=Argon2Params(1, 64, 1))
     rec = register(old.client, "alice", "alice-password")
@@ -1237,7 +1237,7 @@ def test_verify_refreshes_when_retire_lands_during_hash(svc, monkeypatch):
 
 
 def test_mint_retries_when_retire_lands_during_protect(svc, monkeypatch):
-    import rpv.service.app as app_mod
+    import rotapass.service.app as app_mod
 
     real = app_mod._protect
     fire = _rotate_and_retire_once(svc)
@@ -1254,7 +1254,7 @@ def test_mint_retries_when_retire_lands_during_protect(svc, monkeypatch):
 
 
 def test_rekey_batch_redone_when_retire_lands_mid_batch(svc, monkeypatch):
-    import rpv.service.app as app_mod
+    import rotapass.service.app as app_mod
 
     recs = [register(svc.client, u, "pw-" + u) for u in ("a", "b")]
     rotate(svc.client)  # epoch 1
@@ -1276,8 +1276,8 @@ def test_rekey_batch_redone_when_retire_lands_mid_batch(svc, monkeypatch):
 
 @pytest.mark.parametrize("bad", [(1, 64.0, 1), (1.0, 64, 1), (1, 64, True), ("1", 64, 1)])
 def test_params_acceptable_requires_ints(bad):
-    from rpv.hashing import Argon2Params
-    from rpv.service.envelope import params_acceptable
+    from rotapass.hashing import Argon2Params
+    from rotapass.service.envelope import params_acceptable
 
     t, m, p = bad
     assert params_acceptable(Argon2Params(time_cost=t, memory_kib=m, parallelism=p)) is False
@@ -1286,7 +1286,7 @@ def test_params_acceptable_requires_ints(bad):
 def test_verify_never_says_ok_with_a_dead_record(svc, monkeypatch):
     # Retire lands after every mint attempt: refresh cannot succeed, and the
     # stored record is below the floor, so the answer must be 503 (retry), not ok.
-    import rpv.service.app as app_mod
+    import rotapass.service.app as app_mod
 
     rec = register(svc.client, "alice", "alice-password")  # creation 0
     rotate(svc.client)  # epoch 1: refresh due
@@ -1305,7 +1305,7 @@ def test_verify_never_says_ok_with_a_dead_record(svc, monkeypatch):
 
 def test_verify_ok_without_refresh_when_record_still_live(svc, monkeypatch):
     # Refresh fails but nothing was retired: best-effort ok without a record.
-    import rpv.service.app as app_mod
+    import rotapass.service.app as app_mod
 
     rec = register(svc.client, "alice", "alice-password")
     rotate(svc.client)
@@ -1319,7 +1319,7 @@ def test_verify_ok_without_refresh_when_record_still_live(svc, monkeypatch):
 
 
 def test_params_acceptable_rejects_non_params():
-    from rpv.service.envelope import params_acceptable
+    from rotapass.service.envelope import params_acceptable
 
     assert params_acceptable(None) is False
 
@@ -1329,8 +1329,8 @@ def test_verify_limiter_busy_on_params_refresh_with_dead_record(tmp_path, monkey
     # landed during the first hash: clean 503, and no ERROR log.
     import logging
 
-    from rpv.hashing import Argon2Params
-    import rpv.service.app as app_mod
+    from rotapass.hashing import Argon2Params
+    import rotapass.service.app as app_mod
 
     old = make_service(tmp_path, name="s.bin", params=Argon2Params(1, 64, 1))
     rec = register(old.client, "alice", "alice-password")  # creation 0

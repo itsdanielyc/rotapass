@@ -1,4 +1,4 @@
-"""Command line interface for rpv-keyholder."""
+"""Command line interface for rotapass."""
 
 from __future__ import annotations
 
@@ -29,9 +29,9 @@ def _load_keystore(state: Path) -> Keystore:
 
 
 def _check_tokens() -> tuple[str, str]:
-    api = os.environ.get("RPV_API_TOKEN", "")
-    admin = os.environ.get("RPV_ADMIN_TOKEN", "")
-    for name, value in (("RPV_API_TOKEN", api), ("RPV_ADMIN_TOKEN", admin)):
+    api = os.environ.get("ROTAPASS_API_TOKEN", "")
+    admin = os.environ.get("ROTAPASS_ADMIN_TOKEN", "")
+    for name, value in (("ROTAPASS_API_TOKEN", api), ("ROTAPASS_ADMIN_TOKEN", admin)):
         if len(value) < _MIN_TOKEN_CHARS:
             raise KeystoreError(
                 f"{name} must be set and at least {_MIN_TOKEN_CHARS} characters"
@@ -41,13 +41,13 @@ def _check_tokens() -> tuple[str, str]:
                 f"{name} must contain only printable non-space ASCII characters"
             )
     if api == admin:
-        raise KeystoreError("RPV_API_TOKEN and RPV_ADMIN_TOKEN must be different")
+        raise KeystoreError("ROTAPASS_API_TOKEN and ROTAPASS_ADMIN_TOKEN must be different")
     return api, admin
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        prog="rpv-keyholder",
+        prog="rotapass",
         description="HTTP+JSON password-verifier key holder (ModuleRCV).",
     )
     sub = parser.add_subparsers(dest="command", required=True)
@@ -140,7 +140,7 @@ def main(argv: list[str] | None = None) -> int:
                 import uvicorn
 
                 print(
-                    f"rpv-keyholder serving on {args.host}:{args.port} "
+                    f"rotapass serving on {args.host}:{args.port} "
                     f"(epoch {ks.epoch}, argon2={args.argon2})",
                     flush=True,
                 )

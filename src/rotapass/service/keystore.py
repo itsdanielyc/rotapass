@@ -36,7 +36,7 @@ from pathlib import Path
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from ..candidates.mrcv import MRCVKey, ModuleRCV
+from ..mrcv import MRCVKey, ModuleRCV
 
 __all__ = [
     "KeystoreError",
@@ -117,7 +117,7 @@ class StateFileLock:
             os.close(fd)
             raise KeystoreError(
                 f"state file {self._state_path} is locked by another "
-                "rpv-keyholder process; stop it before running this command"
+                "rotapass process; stop it before running this command"
             ) from exc
         self._fd = fd
         return self
@@ -181,9 +181,9 @@ def decode_master_key(text: str) -> bytes:
 
 
 def load_master_key_from_env(env: dict[str, str] | None = None) -> bytes:
-    """Master key from RPV_MASTER_KEY_FILE if set, else RPV_MASTER_KEY."""
+    """Master key from ROTAPASS_MASTER_KEY_FILE if set, else ROTAPASS_MASTER_KEY."""
     env = os.environ if env is None else env
-    path = env.get("RPV_MASTER_KEY_FILE")
+    path = env.get("ROTAPASS_MASTER_KEY_FILE")
     if path:
         try:
             text = Path(path).read_text(encoding="utf-8")
@@ -192,12 +192,12 @@ def load_master_key_from_env(env: dict[str, str] | None = None) -> bytes:
                 f"cannot read master key file {path!r}: {exc.strerror or exc}"
             ) from exc
         return decode_master_key(text)
-    value = env.get("RPV_MASTER_KEY")
+    value = env.get("ROTAPASS_MASTER_KEY")
     if value:
         return decode_master_key(value)
     raise KeystoreError(
-        "no master key: set RPV_MASTER_KEY (base64) or "
-        "RPV_MASTER_KEY_FILE (path to a file containing it)"
+        "no master key: set ROTAPASS_MASTER_KEY (base64) or "
+        "ROTAPASS_MASTER_KEY_FILE (path to a file containing it)"
     )
 
 
@@ -232,7 +232,7 @@ def atomic_write(path: Path, data: bytes) -> None:
     path = Path(path)
     directory = path.parent if str(path.parent) else Path(".")
     directory.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".rpv-state-", suffix=".tmp", dir=str(directory))
+    fd, tmp_name = tempfile.mkstemp(prefix=".rotapass-state-", suffix=".tmp", dir=str(directory))
     tmp = Path(tmp_name)
     try:
         with os.fdopen(fd, "wb") as f:

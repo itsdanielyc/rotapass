@@ -1,6 +1,6 @@
-# rpv-keyholder: language-neutral password verification service
+# rotapass: language-neutral password verification service
 
-`rpv-keyholder` is a small HTTP+JSON service that performs all password
+`rotapass` is a small HTTP+JSON service that performs all password
 cryptography (Argon2id, then the ModuleRCV post-quantum rotatable
 verifier) on behalf of an application written in any language. The
 application never sees a password hash it can compute itself: it stores
@@ -42,24 +42,24 @@ You need three secrets, all distinct:
 
 | Secret | Where | Notes |
 | --- | --- | --- |
-| Master key | `RPV_MASTER_KEY` (base64, 32 bytes) or `RPV_MASTER_KEY_FILE` (path to a file containing it, e.g. a Docker secret) | Encrypts the key-holder state file. Generate with `rpv-keyholder gen-master-key`. |
-| API token | `RPV_API_TOKEN` (≥ 32 characters) | For register/verify/apply/rekey/tokens. Held by your app server. |
-| Admin token | `RPV_ADMIN_TOKEN` (≥ 32 characters, different from the API token) | For rotate/retire only. Keep it offline / in a secrets manager; the API token cannot rotate or retire. |
+| Master key | `ROTAPASS_MASTER_KEY` (base64, 32 bytes) or `ROTAPASS_MASTER_KEY_FILE` (path to a file containing it, e.g. a Docker secret) | Encrypts the key-holder state file. Generate with `rotapass gen-master-key`. |
+| API token | `ROTAPASS_API_TOKEN` (≥ 32 characters) | For register/verify/apply/rekey/tokens. Held by your app server. |
+| Admin token | `ROTAPASS_ADMIN_TOKEN` (≥ 32 characters, different from the API token) | For rotate/retire only. Keep it offline / in a secrets manager; the API token cannot rotate or retire. |
 
 ```sh
-export RPV_MASTER_KEY="$(rpv-keyholder gen-master-key)"
-export RPV_API_TOKEN="…at least 32 random characters…"
-export RPV_ADMIN_TOKEN="…a different secret, at least 32 characters…"
+export ROTAPASS_MASTER_KEY="$(rotapass gen-master-key)"
+export ROTAPASS_API_TOKEN="…at least 32 random characters…"
+export ROTAPASS_ADMIN_TOKEN="…a different secret, at least 32 characters…"
 
-rpv-keyholder init --state /var/lib/rpv-keyholder/state.bin
-rpv-keyholder serve --state /var/lib/rpv-keyholder/state.bin --host 127.0.0.1 --port 8000
+rotapass init --state /var/lib/rotapass/state.bin
+rotapass serve --state /var/lib/rotapass/state.bin --host 127.0.0.1 --port 8000
 ```
 
 `serve` refuses to start if a token is missing or shorter than 32
 characters, contains whitespace or non-printable/non-ASCII characters,
 if the two tokens are equal, if the master key is missing, or if the
 state file cannot be decrypted with it (wrong master key or corrupt
-file). Before `serve`, check state with `rpv-keyholder status --state …`
+file). Before `serve`, check state with `rotapass status --state …`
 (prints epoch, token count and `min_creation_epoch` only). Only one
 process may hold a state file at a time: `serve` and the offline
 `init`/`rotate`/`retire` commands hold an interprocess lock
@@ -73,22 +73,22 @@ confidential as that channel.
 ### Docker
 
 ```sh
-export RPV_API_TOKEN="…at least 32 random characters…"
-export RPV_ADMIN_TOKEN="…a different secret, at least 32 characters…"
-# Put the master key (from `rpv-keyholder gen-master-key`) in ./rpv_master_key.txt
+export ROTAPASS_API_TOKEN="…at least 32 random characters…"
+export ROTAPASS_ADMIN_TOKEN="…a different secret, at least 32 characters…"
+# Put the master key (from `rotapass gen-master-key`) in ./rotapass_master_key.txt
 # and keep that file out of version control.
 docker compose up --build
 ```
 
 The image runs as a non-root user, keeps state in the `keyholder-state`
 volume at `/data/state.bin`, and takes the master key from
-`RPV_MASTER_KEY_FILE=/run/secrets/rpv_master_key` (a bind-mounted secret
-file) plus `RPV_API_TOKEN` / `RPV_ADMIN_TOKEN` from the environment. The
+`ROTAPASS_MASTER_KEY_FILE=/run/secrets/rotapass_master_key` (a bind-mounted secret
+file) plus `ROTAPASS_API_TOKEN` / `ROTAPASS_ADMIN_TOKEN` from the environment. The
 compose example binds port 8000 to host loopback only; put a TLS proxy
 in front if it must be reachable from elsewhere. **Initialize the state
 file once** against the same volume — for example with a one-off
 container that shares the volume and the master-key secret:
-`docker compose run --rm keyholder rpv-keyholder init --state /data/state.bin`
+`docker compose run --rm keyholder rotapass init --state /data/state.bin`
 — before first use. The service refuses to start against a missing
 state file rather than inventing one.
 
@@ -98,7 +98,7 @@ Planned rotation (compromise response or routine hygiene) is three
 steps, in this order:
 
 1. **Rotate.** Call `POST /v1/rotate` with the admin token (or stop the
-   service and run `rpv-keyholder rotate --state …`). The new epoch's
+   service and run `rotapass rotate --state …`). The new epoch's
    state is persisted atomically **before** the endpoint responds.
 2. **Rekey every stored record.** Call `POST /v1/rekey` (API token, at
    most 1000 records per call) over the whole user table, in batches,
@@ -112,7 +112,7 @@ steps, in this order:
 3. **Retire the old creation epochs.** Only once the rekey pass has
    finished (no `failed` entries left unaccounted for), call
    `POST /v1/retire {"before_epoch": <new epoch>}` with the admin token
-   (or run `rpv-keyholder retire --state … --before-epoch <new epoch>`
+   (or run `rotapass retire --state … --before-epoch <new epoch>`
    offline). Records created below that epoch are then rejected by
    `/v1/verify` and `/v1/rekey`. The floor can never decrease, and
    cannot exceed the current epoch.
@@ -218,8 +218,8 @@ and the old epochs retired (see "Rotating keys").
 
 ## Configuration summary
 
-- `RPV_MASTER_KEY` / `RPV_MASTER_KEY_FILE` — master key (see above).
-- `RPV_API_TOKEN`, `RPV_ADMIN_TOKEN` — bearer tokens, ≥ 32 printable
+- `ROTAPASS_MASTER_KEY` / `ROTAPASS_MASTER_KEY_FILE` — master key (see above).
+- `ROTAPASS_API_TOKEN`, `ROTAPASS_ADMIN_TOKEN` — bearer tokens, ≥ 32 printable
   non-space ASCII characters, distinct.
 - `serve --argon2 owasp|test` — Argon2id parameters for new/refreshed
   records (default `owasp`: m = 19 MiB, t = 2, p = 1). Changing this

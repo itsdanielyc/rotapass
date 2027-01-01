@@ -1,7 +1,7 @@
 [project]
-name = "rpv"
+name = "rotapass"
 version = "0.1.0"
-description = "Research prototypes: post-quantum rotatable password verifiers"
+description = "Post-quantum rotatable password verification service (ModuleRCV + Argon2id). Unaudited."
 authors = [
     { name = "Daniel", email = "97357730+itsdanielyc@users.noreply.github.com" }
 ]
@@ -15,7 +15,7 @@ dependencies = [
 ]
 
 [project.scripts]
-rpv-keyholder = "rpv.service.cli:main"
+rotapass = "rotapass.service.cli:main"
 
 [build-system]
 requires = ["uv_build>=0.12.21,<0.13.0"]

@@ -23,7 +23,7 @@ import struct
 from dataclasses import dataclass
 from typing import Sequence
 
-from ..candidates.mrcv import ModuleRCV
+from ..mrcv import ModuleRCV
 from ..hashing import Argon2Params
 
 __all__ = [

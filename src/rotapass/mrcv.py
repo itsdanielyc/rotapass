@@ -1,9 +1,10 @@
 """ModuleRCV: RCV exact recomputation over Module-LWE with key switching.
 
-RCV's idea (``rpv.candidates.rcv``) needs no decryption at login, so the
-stored record cannot leak the secret through login answers.  RCV sits on
+RCV's idea (see the research repository,
+pq-rotatable-password-verifiers) needs no decryption at login, so the
+stored record cannot leak the secret through login answers. RCV sits on
 plain-LWE LWEUE, which costs about 1 MB per record and whose updates are
-bi-directional (old key + token gives the new key).  ModuleRCV keeps the
+bi-directional (old key + token gives the new key). ModuleRCV keeps the
 same exact-recomputation shell but replaces the base scheme with a
 Module-LWE updatable encryption whose updates are key switches, so a
 record is 4,617 bytes and updates are one-way in the forward direction.
@@ -29,7 +30,7 @@ current epoch (as in RCV).
 Deterministic protection at epoch ``e`` under secret ``s_e`` (CBD
 coefficients): the message digest is
 ``m = SHA-256(len(uid)_8BE || uid || x)`` (the same derivation as
-``message_bits`` in ``rpv.lattice.lweue``), bit ``i`` becoming
+``message_bits`` in the research repository's LWEUE), bit ``i`` becoming
 coefficient ``i`` of a polynomial; ``k_fo = SHA-256(b"rpv-mrcv-fo" ||
 packed s_e)`` and ``rho = HMAC-SHA256(k_fo, m)``.  Keying ``rho`` by the
 32-byte digest ``m`` (uid stays bound inside ``m``) is what makes a
@@ -103,7 +104,7 @@ from typing import Any
 
 import numpy as np
 
-from ..interface import X_LEN, SchemeInfo
+from .interface import X_LEN, SchemeInfo
 
 __all__ = ["MRCVKey", "ModuleRCV"]
 

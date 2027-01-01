@@ -1,4 +1,4 @@
-# rpv-keyholder API
+# rotapass API
 
 Base URL: `http://<host>:<port>` (default `http://127.0.0.1:8000`).
 All request and response bodies are JSON (`Content-Type:
@@ -9,8 +9,8 @@ application/json`) except that binary data inside them is base64.
 Every endpoint except `GET /v1/health` requires
 `Authorization: Bearer <token>`:
 
-- `RPV_API_TOKEN` — register, verify, apply, rekey, tokens.
-- `RPV_ADMIN_TOKEN` — rotate and retire only. The API token gets `403`
+- `ROTAPASS_API_TOKEN` — register, verify, apply, rekey, tokens.
+- `ROTAPASS_ADMIN_TOKEN` — rotate and retire only. The API token gets `403`
   here; missing/wrong tokens get `401`.
 
 Compare failure is uniform: `401 {"error": "unauthorized"}`.
@@ -126,7 +126,7 @@ below `before_epoch` are rejected by `/v1/verify` and `/v1/rekey`.
 and must never decrease the floor; violations are `400`. The API token
 gets `403`. Retiring before every stored record has been rekeyed locks
 those users out, so treat this as a separate, deliberate step. The
-offline equivalent is `rpv-keyholder retire --state … --before-epoch N`.
+offline equivalent is `rotapass retire --state … --before-epoch N`.
 
 ### `GET /v1/tokens`
 
@@ -168,7 +168,7 @@ a `record`, save it in place of the old one before responding.
 
 ```js
 const BASE = "http://127.0.0.1:8000";
-const API_TOKEN = process.env.RPV_API_TOKEN;
+const API_TOKEN = process.env.ROTAPASS_API_TOKEN;
 
 async function kh(path, body) {
   const res = await fetch(BASE + path, {
@@ -205,7 +205,7 @@ function kh_post(string $path, array $body): array {
         CURLOPT_RETURNTRANSFER => true,
         CURLOPT_HTTPHEADER => [
             'Content-Type: application/json',
-            'Authorization: Bearer ' . getenv('RPV_API_TOKEN'),
+            'Authorization: Bearer ' . getenv('ROTAPASS_API_TOKEN'),
         ],
         CURLOPT_POSTFIELDS => json_encode($body),
     ]);
@@ -256,7 +256,7 @@ func verify(userID, password string, stored *string) (verifyResponse, error) {
 		return verifyResponse{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+os.Getenv("RPV_API_TOKEN"))
+	req.Header.Set("Authorization", "Bearer "+os.Getenv("ROTAPASS_API_TOKEN"))
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return verifyResponse{}, err

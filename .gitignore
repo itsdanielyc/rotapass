@@ -2,6 +2,5 @@
 __pycache__/
 .pytest_cache/
 *.pyc
-bench/results/raw/
-rpv_master_key.txt
+rotapass_master_key.txt
 .env

@@ -1,34 +1,37 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
-# Post-quantum rotatable password verifiers (`rpv`)
+# rotapass
 
-Research and prototypes for rotating the secret key ("pepper") that protects
-stored password hashes, **without the passwords, without the users, and
-without exposing the hashes**, in a way meant to stay secure against quantum
-computers.
+Post-quantum password verification with a **rotatable server key**.
+`rotapass` is a small HTTP+JSON service that stores each password as an
+Argon2id hash wrapped in a ModuleRCV record (a Module-LWE construction). You
+can rotate the secret key behind all stored records **without the passwords,
+without the users, and without exposing the hashes**, and a stolen old key
+does not reveal the new one. Any language can call it over HTTP.
 
-> **Unaudited research cryptography.** Everything here was designed and
-> reviewed by AI agents, not by independent human cryptographers. The
-> lattice constructions are new, their security levels are estimates by
-> analogy (not lattice-estimator runs), and the Python code makes no
-> constant-time guarantees. Read [research/README.md](research/README.md)
-> for what is and is not established before relying on any of it.
+> **Unaudited cryptography.** ModuleRCV is a new construction, designed and
+> reviewed by AI agents, not by independent human cryptographers. Its
+> security level is an estimate by analogy with ML-DSA (no lattice-estimator
+> run), and the Python code makes no constant-time guarantees. Underneath the
+> ModuleRCV layer every record is an ordinary Argon2id hash, so the fallback
+> if the new layer fails is the usual salted Argon2id protection. Read
+> [docs/keyholder.md](docs/keyholder.md) for what is and is not protected.
 
-![Overview](research/figures/what-we-built.png)
+## What it gives you
 
-## What is here
+- **Records:** 4.6 KB per user.
+- **Rotation:** one 11.5 KB public update moves every record to the new key.
+  The procedure is rotate → rekey all records → retire the old epochs, and none
+  of it needs a password.
+- **One-way updates:** the old key plus the update does not give the new key.
+- **Login:** verification recomputes the expected record and compares bytes,
+  so a tampered record reveals nothing.
+- **API:** `register`, `verify`, `rotate`, `apply`, `rekey`, `retire`,
+  `tokens`, `health`. There are separate app and admin bearer tokens, an
+  encrypted state file, and size and concurrency limits.
 
-| Part | What it is | Status |
-|---|---|---|
-| **Login-oracle attack** (`rpv.attacks.login_oracle`) | Recovers the server key of lattice updatable encryption (LWEUE, Jiang 2020) used for password storage, from login yes/no answers only (~30,700 logins at full size) | Reproduced by independent checkers |
-| **ModuleRCV** (`rpv.candidates.mrcv`) | Module-LWE verifier with exact-recomputation checks: 4.6 KB records, one 11.5 KB public token per rotation for all users, one-way key updates, keyed rekey without passwords | Prototype, reviewed; see limits in `research/03` |
-| **rpv-keyholder** (`rpv.service`) | Language-neutral HTTP+JSON service wrapping Argon2id + ModuleRCV: register, verify, rotate → rekey → retire | Production-style engineering around unaudited crypto: [docs/keyholder.md](docs/keyholder.md), [docs/api.md](docs/api.md) |
-| **EpochSlots** (`rpv.candidates.epoch_slots`) | Alternative built only from NIST primitives (ML-KEM-768, AES-GCM): 14 KB records, 8-byte rotation token, records expire after 12 rotations | Prototype, reviewed |
-| **OnionPHE** (`rpv.hardening`) | Rate-limited password hardening with a post-quantum partially-oblivious PRF (half-gates garbled AES-256 + ML-KEM-1024 oblivious transfer); the rate limiter never sees the password hash | Prototype, reviewed; ~0.36 s and ~1.4 MB per evaluation |
-| Baselines | HMAC pepper, AES pepper re-encrypted in an HSM, nested symmetric UE, plain LWEUE, the first RCV | For comparison and benchmarks |
-
-The research write-ups are in [research/](research/): prior art, threat model,
-the attack and candidates, and the oblivious hardening service.
+What it does **not** do (yet): limit login attempts per user or IP. Your app
+must still throttle logins.
 
 ## Quick start
 
@@ -36,28 +39,33 @@ Requires Python 3.14 and [uv](https://docs.astral.sh/uv/).
 
 ```sh
 uv sync
-uv run pytest -q                                   # full test suite (~2.5 min)
-uv run python -m rpv.attacks.login_oracle --n 256  # the attack, quarter size (~5 s)
-uv run python bench/run.py --help                  # benchmarks
-```
+uv run pytest -q    # test suite
 
-Run the key-holder service locally (any language can then call it over HTTP):
-
-```sh
-export RPV_MASTER_KEY="$(uv run rpv-keyholder gen-master-key)"
-export RPV_API_TOKEN="replace-with-at-least-32-random-characters"
-export RPV_ADMIN_TOKEN="replace-with-a-different-32-plus-char-secret"
-uv run rpv-keyholder init  --state ./state.bin
-uv run rpv-keyholder serve --state ./state.bin --host 127.0.0.1 --port 8000
+export ROTAPASS_MASTER_KEY="$(uv run rotapass gen-master-key)"
+export ROTAPASS_API_TOKEN="replace-with-at-least-32-random-characters"
+export ROTAPASS_ADMIN_TOKEN="replace-with-a-different-32-plus-char-secret"
+uv run rotapass init  --state ./state.bin
+uv run rotapass serve --state ./state.bin --host 127.0.0.1 --port 8000
 ```
 
 Then see [docs/api.md](docs/api.md) for curl, Node, PHP and Go examples, and
-[docs/keyholder.md](docs/keyholder.md) for rotation, backups and what is and
-is not protected. A `Dockerfile` and `docker-compose.yml` are included
-(not built or tested in CI).
+[docs/keyholder.md](docs/keyholder.md) for rotation, backups and the threat
+model. A `Dockerfile` and `docker-compose.yml` are included (not yet built in
+CI).
+
+**Back up the state file and the master key.** Losing either means every user
+must reset their password.
+
+## Where this came from
+
+rotapass is the usable part of the research project
+[pq-rotatable-password-verifiers](https://github.com/itsdanielyc/pq-rotatable-password-verifiers).
+That repository holds the attack on lattice updatable encryption that
+motivated it, the alternative schemes (including EpochSlots, built only from
+NIST primitives), the post-quantum oblivious hardening service (OnionPHE), the
+benchmarks and the write-ups. Stored records carry the format prefix `rpv1.`
+from that project.
 
 ## Licence
 
-MIT, see [LICENSE](LICENSE). The vendored Bristol Fashion AES-256 circuit in
-`src/rpv/hardening/circuits/` is under its own BSD-2-clause licence (see the
-README and License.txt there).
+MIT, see [LICENSE](LICENSE).

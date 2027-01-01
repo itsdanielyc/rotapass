@@ -4,8 +4,8 @@ All password cryptography happens here: the calling application stores
 one opaque envelope string per user and POSTs a password to register or
 verify.  Passwords, records and keys are never logged.
 
-Authentication is a single bearer token per role: ``RPV_API_TOKEN`` for
-register/verify/apply/rekey/tokens and ``RPV_ADMIN_TOKEN`` for
+Authentication is a single bearer token per role: ``ROTAPASS_API_TOKEN`` for
+register/verify/apply/rekey/tokens and ``ROTAPASS_ADMIN_TOKEN`` for
 rotate/retire.  The
 tokens are distinct shared secrets held by the calling application; the
 service is meant to run on a loopback/private network, behind TLS if it
@@ -30,7 +30,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from ..candidates.mrcv import MRCVKey, ModuleRCV
+from ..mrcv import MRCVKey, ModuleRCV
 from ..hashing import OWASP_MIN, Argon2Params, argon2id_hash
 from .envelope import (
     SALT_LEN,
@@ -44,7 +44,7 @@ from .keystore import Keystore, KeystoreError, KeystoreSnapshot
 
 __all__ = ["create_app", "ApiError"]
 
-logger = logging.getLogger("rpv.service")
+logger = logging.getLogger("rotapass.service")
 
 _BODY_LIMIT = 1024 * 1024  # 1 MiB
 _APPLY_BODY_LIMIT = 8 * 1024 * 1024  # 8 MiB

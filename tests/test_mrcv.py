@@ -1,4 +1,4 @@
-"""Tests for rpv.candidates.mrcv.ModuleRCV (Module-LWE RCV)."""
+"""Tests for rotapass.mrcv.ModuleRCV (Module-LWE RCV)."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import os
 import numpy as np
 import pytest
 
-from rpv.candidates.mrcv import (
+from rotapass.mrcv import (
     _BASE,
     _K,
     _L,

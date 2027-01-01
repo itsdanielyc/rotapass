@@ -392,7 +392,7 @@ wheels = [
 ]
 
 [[package]]
-name = "rpv"
+name = "rotapass"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
