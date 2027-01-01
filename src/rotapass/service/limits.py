@@ -70,8 +70,6 @@ class _Bucket:
     tokens: float
     updated: float
     inflight: int = 0
-    bypass_inflight: int = 0
-    refill_gen: int = 0
 
 
 @dataclass
@@ -146,9 +144,7 @@ class LoginLimiter:
         # A full bucket with reservations still in flight must keep its
         # entry: the in-flight count is part of its state (a success
         # refills to capacity minus that count).
-        return (
-            bucket.inflight == 0 and bucket.bypass_inflight == 0 and bucket.tokens >= float(capacity) - _EPS
-        )
+        return bucket.inflight == 0 and bucket.tokens >= float(capacity) - _EPS
 
     def _existing_bucket(
         self,
@@ -306,19 +302,14 @@ class LoginLimiter:
                 user_bucket.tokens = max(0.0, user_bucket.tokens - 1.0)
                 user_bucket.inflight += 1
                 self._put_user_bucket(user_key, user_bucket, now)
-            bypass_gen = 0
-            if bypass:
-                assert user_bucket is not None
-                # No token is spent now, but the bypass counts as
-                # in-flight: a success landing meanwhile refills to
-                # capacity minus in-flight attempts, charging this one.
-                user_bucket.bypass_inflight += 1
-                bypass_gen = user_bucket.refill_gen
-                self._put_user_bucket(user_key, user_bucket, now)
+            # A bypass spends no user token: it spends the pair's trust
+            # (single-flight below, removed on failure), so each trusted
+            # pair is worth at most one wrong guess while the bucket is
+            # empty, and it never interacts with refills.
             if pair is not None:
                 pair.inflight += 1
                 self._pairs.move_to_end(pair_key)
-            return VerifyAttempt(self, user_key, pair_key, reserved, client_key, bypass, bypass_gen)
+            return VerifyAttempt(self, user_key, pair_key, reserved, client_key, bypass)
 
     def begin_register(self, client: bytes | None) -> int | None:
         """Gate a register attempt: spend one client token if allowed."""
@@ -359,24 +350,15 @@ class LoginLimiter:
             bucket = _Bucket(float(self.login_failures), now)
         if attempt.reserved:
             bucket.inflight = max(0, bucket.inflight - 1)
-        elif attempt.bypass:
-            bucket.bypass_inflight = max(0, bucket.bypass_inflight - 1)
         if success:
-            # Refill to full minus the attempts still in flight (reserved
-            # and bypass): those settle normally afterwards and are not
-            # forgiven.  The generation bump marks every bypass still in
-            # flight as charged by this refill.
-            # Never below zero: more attempts can be in flight than F.
-            bucket.tokens = float(max(0, self.login_failures - bucket.inflight - bucket.bypass_inflight))
+            # Refill to full minus the reserved attempts still in flight:
+            # those settle normally afterwards and are not forgiven.  At
+            # most F can be in flight, so this is never negative.
+            bucket.tokens = float(self.login_failures - bucket.inflight)
             bucket.updated = now
-            bucket.refill_gen += 1
-        elif refund:
-            if attempt.reserved or (attempt.bypass and bucket.refill_gen != attempt.bypass_gen):
-                # A reserved refund returns its token; a bypass refund
-                # returns its token only if a success charged it (above).
-                bucket.tokens = min(float(self.login_failures), bucket.tokens + 1.0)
-        # A failure keeps its token spent (already deducted at begin, or
-        # charged by an intervening success for a bypass).
+        elif refund and attempt.reserved:
+            bucket.tokens = min(float(self.login_failures), bucket.tokens + 1.0)
+        # A failure keeps its token spent (deducted at begin).
         self._put_user_bucket(attempt.user_key, bucket, now)
 
     def _settle_client_bucket(self, attempt: VerifyAttempt, *, refund: bool, now: float) -> None:
@@ -469,7 +451,6 @@ class VerifyAttempt:
     reserved: bool
     client_key: bytes = b""
     bypass: bool = False
-    bypass_gen: int = 0
     _settled: bool = False
 
     def refund(self) -> None:

@@ -460,40 +460,6 @@ def test_trusted_bypass_is_single_flight_when_all_begun_first():
     assert limiter.begin_verify(b"alice", b"mine") == 60
 
 
-def test_bypass_in_flight_is_charged_by_an_intervening_success():
-    from rotapass.service.limits import LoginLimiter
-
-    def fresh(failures):
-        limiter = LoginLimiter(
-            login_failures=failures,
-            login_refill_seconds=60,
-            client_attempts=0,
-            client_refill_seconds=1,
-            clock=FakeClock(),
-        )
-        limiter.record_success(_begin(limiter, b"alice", b"mine"))  # trusted pair
-        return limiter
-
-    # A bypass in flight when a reserved attempt succeeds is charged
-    # against the refill: its later failure still costs a token.
-    limiter = fresh(2)
-    winner = _begin(limiter, b"alice", b"attacker")
-    other = _begin(limiter, b"alice", b"attacker")  # bucket now empty
-    bypass = _begin(limiter, b"alice", b"mine")
-    limiter.record_success(winner)
-    limiter.record_failure(other)
-    limiter.record_failure(bypass)
-    assert limiter.begin_verify(b"alice", b"attacker") == 60
-
-    # A bypass refunded after such a success returns its charge instead.
-    limiter = fresh(1)
-    winner = _begin(limiter, b"alice", b"attacker")  # bucket now empty
-    bypass = _begin(limiter, b"alice", b"mine")
-    limiter.record_success(winner)
-    bypass.refund()
-    limiter.record_failure(_begin(limiter, b"alice", b"attacker"))
-
-
 def test_reservation_all_begun_before_any_settled_caps_at_f():
     from rotapass.service.limits import LoginLimiter
 
@@ -906,22 +872,6 @@ def _bare_limiter(failures, **kw):
     )
 
 
-def test_success_refill_never_goes_negative():
-    # More attempts in flight than F when a success settles: the bucket must
-    # clamp at zero, so the next wait is one refill period, not two.
-    limiter = _bare_limiter(2)
-    for client in (b"mine1", b"mine2"):
-        limiter.record_success(_begin(limiter, b"alice", client))  # trust two pairs
-    winner = _begin(limiter, b"alice", b"attacker")
-    other = _begin(limiter, b"alice", b"attacker")  # bucket empty
-    b1 = _begin(limiter, b"alice", b"mine1")  # bypass
-    b2 = _begin(limiter, b"alice", b"mine2")  # bypass
-    limiter.record_success(winner)
-    for attempt in (other, b1, b2):
-        limiter.record_failure(attempt)
-    assert limiter.begin_verify(b"alice", b"attacker") == 60
-
-
 def test_refunded_bypass_can_bypass_again_and_mints_no_token():
     limiter = _bare_limiter(1)
     limiter.record_success(_begin(limiter, b"alice", b"mine"))
@@ -954,4 +904,71 @@ def test_eviction_scans_only_a_few_entries():
     for i in range(50):
         _fail(limiter, f"new{i}".encode())
     assert len(limiter._users) <= 1000
+    assert CountingDict.yielded <= 50 * 16
+
+
+def test_bypass_spends_trust_not_user_tokens():
+    # F=2, one trusted pair. After a success, the attacker gets exactly
+    # F reserved wrong guesses plus one per trusted pair.
+    limiter = _bare_limiter(2)
+    limiter.record_success(_begin(limiter, b"alice", b"mine"))
+    winner = _begin(limiter, b"alice", b"attacker")
+    other = _begin(limiter, b"alice", b"attacker")  # bucket empty
+    bypass = _begin(limiter, b"alice", b"mine")
+    limiter.record_success(winner)  # refill to F minus "other" in flight
+    limiter.record_failure(other)
+    limiter.record_failure(bypass)  # costs the pair's trust, not a token
+    limiter.record_failure(_begin(limiter, b"alice", b"attacker"))
+    assert limiter.begin_verify(b"alice", b"attacker") == 60
+    assert limiter.begin_verify(b"alice", b"mine") == 60
+
+
+def test_wrong_guesses_after_a_success_never_exceed_f_plus_trusted_pairs():
+    # More bypasses in flight than F when the success settles, then each
+    # bypass refunded and retried: still at most F + trusted pairs.
+    failures = 2
+    limiter = _bare_limiter(failures)
+    trusted = [b"t1", b"t2", b"t3", b"real"]
+    for client in trusted:
+        limiter.record_success(_begin(limiter, b"alice", client))
+    success = _begin(limiter, b"alice", b"real")
+    _fail(limiter, b"alice", b"attacker")  # bucket empty
+    bypasses = [_begin(limiter, b"alice", c) for c in trusted[:3]]
+    limiter.record_success(success)
+    wrong = 0
+    for bypass in bypasses:
+        bypass.refund()
+        attempt = limiter.begin_verify(b"alice", b"attacker")
+        if not isinstance(attempt, int):
+            limiter.record_failure(attempt)
+            wrong += 1
+    for client in [b"attacker", *trusted]:
+        while True:
+            attempt = limiter.begin_verify(b"alice", client)
+            if isinstance(attempt, int):
+                break
+            limiter.record_failure(attempt)
+            wrong += 1
+    assert wrong <= failures + len(trusted)
+
+
+def test_pair_eviction_scans_only_a_few_entries():
+    from collections import OrderedDict
+
+    class CountingDict(OrderedDict):
+        yielded = 0
+
+        def items(self):
+            for item in super().items():
+                CountingDict.yielded += 1
+                yield item
+
+    limiter = _bare_limiter(10, max_entries=1000)
+    limiter._pairs = CountingDict()
+    for i in range(1000):
+        limiter.record_success(_begin(limiter, b"alice", f"c{i}".encode()))
+    CountingDict.yielded = 0
+    for i in range(50):
+        limiter.record_success(_begin(limiter, b"alice", f"n{i}".encode()))
+    assert len(limiter._pairs) <= 1000
     assert CountingDict.yielded <= 50 * 16

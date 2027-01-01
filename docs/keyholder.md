@@ -131,8 +131,8 @@ failure from a trusted pair removes its trust until its next success).
 The bypass is single-flight: using it marks the pair in flight, so a
 concurrent attempt from the same pair gets `429` instead of a second
 bypass (a success restores the trust, a failure removes it, a refund —
-no answer — restores it); a bypass in flight also counts against a
-refill landing meanwhile. An attacker therefore **cannot bypass the
+no answer — restores it). A bypass spends the pair's trust, never a
+token from the user's bucket. An attacker therefore **cannot bypass the
 per-user limit** by inventing
 fresh client strings — a client that has never succeeded for the
 account gets `429` like any other attempt, so the limit means what it
