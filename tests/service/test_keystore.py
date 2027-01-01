@@ -573,3 +573,43 @@ def test_change_master_key_keyboard_interrupt_restores_and_names_backup(tmp_path
     backups = list(tmp_path.glob("state.bin.bak-*"))
     assert len(backups) == 1
     assert getattr(excinfo.value, "backup_path", None) == backups[0]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows .cmd shim resolution")
+def test_master_key_command_windows_batch_path_metacharacters_refused(tmp_path, monkeypatch):
+    # cmd.exe parses the program path too: a .cmd under "bin&pwn&x" would run
+    # "pwn" from PATH. The marker-writing pwn.cmd must never run.
+    marker = tmp_path / "marker.txt"
+    pwn_dir = tmp_path / "pwnbin"
+    pwn_dir.mkdir()
+    (pwn_dir / "pwn.cmd").write_bytes(b"@echo off\r\necho x > " + str(marker).encode() + b"\r\n")
+    evil_dir = tmp_path / "bin&pwn&x"
+    evil_dir.mkdir()
+    master = generate_master_key()
+    (evil_dir / "rpkeyfetch.cmd").write_bytes(b"@echo off\r\n@echo " + base64.b64encode(master) + b"\r\n")
+    monkeypatch.setenv("PATH", os.pathsep.join([str(evil_dir), str(pwn_dir), os.environ.get("PATH", "")]))
+    with pytest.raises(KeystoreError, match="batch-file path may not contain cmd metacharacters"):
+        load_master_key_from_env({"ROTAPASS_MASTER_KEY_COMMAND": "rpkeyfetch"})
+    assert not marker.exists()
+
+
+def test_change_master_key_restore_failure_before_persist_does_not_claim_new_key(tmp_path, monkeypatch):
+    old, new = generate_master_key(), generate_master_key()
+    state = tmp_path / "state.bin"
+    Keystore.create(state, old)
+    orig_atomic_write = keystore_module.atomic_write
+    calls = {"n": 0}
+
+    def flaky_atomic_write(path, data):
+        calls["n"] += 1
+        if calls["n"] >= 2:  # backup succeeds; the persist and the restore both fail
+            raise OSError("injected disk full")
+        return orig_atomic_write(path, data)
+
+    monkeypatch.setattr(keystore_module, "atomic_write", flaky_atomic_write)
+    with pytest.raises(KeystoreError) as excinfo:
+        change_master_key(state, old, new)
+    msg = str(excinfo.value)
+    assert "NEW key" not in msg
+    assert "may still be under the OLD key" in msg
+    assert Keystore.load(state, old).epoch == 0

@@ -224,8 +224,12 @@ One Windows-only restriction: batch files (`.bat`/`.cmd`) are launched
 through `cmd.exe` even though no shell is requested, so `cmd.exe` would
 interpret metacharacters in their arguments. An argument containing any
 of `& | < > ^ % " !` or a newline is therefore **refused** for `.bat`/`.cmd`
-programs (use the `.exe` when one is available; `.exe` programs and POSIX
-programs are unaffected).
+programs, and so is a batch file whose resolved path contains one of them
+(e.g. installed under `C:\R&D\`). Commas, semicolons and `=` are passed
+through, but `cmd.exe` treats them as argument separators, so a batch file
+that reads `%1`, `%2` rather than forwarding `%*` may see them split. Use
+the `.exe` when one is available; `.exe` programs and POSIX programs are
+unaffected.
 
 The command runs at start-up only (and once per offline command), so a
 running server keeps the key it loaded in memory: putting a new value in
