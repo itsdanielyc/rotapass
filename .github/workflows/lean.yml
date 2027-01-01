@@ -1,0 +1,46 @@
+name: Lean proofs
+
+on:
+  pull_request:
+    paths: ["lean/**", ".github/workflows/lean.yml"]
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lean-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  proofs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install elan
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain leanprover/lean4:v4.21.0
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Reject sorry/admit/axiom/native_decide in sources
+        run: |
+          if grep -RInE '\b(sorry|admit|axiom|native_decide)\b' --include='*.lean' lean/RotapassProofs lean/RotapassProofs.lean; then
+            echo "forbidden proof escape found in Lean sources"
+            exit 1
+          fi
+      - name: Download Mathlib cache
+        working-directory: lean
+        run: lake exe cache get
+      - name: Build proofs
+        working-directory: lean
+        run: |
+          set -o pipefail
+          lake build 2>&1 | tee build.log
+          if grep -n "declaration uses 'sorry'" build.log; then
+            echo "build used sorry"
+            exit 1
+          fi
