@@ -595,12 +595,11 @@ class Keystore:
         ks._log_seq = int(lines[-1]["seq"])
         ks._log_mac = str(lines[-1]["mac"])
         ks._append_planned(lines)
-        try:
-            data, fingerprint = _read_state_bytes(path)
-            ks._content_hash = hashlib.sha256(data).hexdigest()
-            ks._state_stat = fingerprint
-        except OSError:
-            pass  # a later replica refresh syncs hash/stat from the file
+        # No content hash yet: re-reading the file here could pick up a
+        # file replaced meanwhile and pair its hash with this snapshot.  A
+        # replica's first refresh hashes and (re)loads whatever is on disk.
+        ks._content_hash = None
+        ks._state_stat = None
         return ks
 
     @classmethod
@@ -798,7 +797,8 @@ class Keystore:
         self._failed_hash = None
         self._read_error_pending = False
         self._logged_replica_error = None
-        self._last_hash_check = float(clock())
+        # In the past, so the first request after enabling always hashes.
+        self._last_hash_check = -math.inf
         with self._lock:
             self._replica = True
             self._snapshot = replace(self._snapshot, is_replica=True)
@@ -834,16 +834,24 @@ class Keystore:
     def refresh_from_disk(self) -> None:
         """Replica only, once per request: reload if the state file changed.
 
-        Never raises.  Only one caller reloads at a time (non-blocking
-        lock); concurrent callers keep using the current snapshot.
-        Fast path: one ``os.stat`` and no read.  A read+hash happens when
-        the stat moved since the last hashed read, when a transient read
-        error is pending, or when the check interval has elapsed.
+        Never raises.  Fast path (lock-free): one ``os.stat`` and no read.
+        A read+hash is due when the stat moved since the last hashed read,
+        when a transient read error is pending, or when the check interval
+        has elapsed; then the caller takes the reload lock and WAITS for
+        any reload already in progress, so no request is served from a
+        snapshot older than the documented bound while a reload runs.
         """
         if not self._replica:
             return
-        if not self._replica_lock.acquire(blocking=False):
+        quick = _state_fingerprint(self._path)
+        if (
+            quick is not None
+            and quick == self._state_stat
+            and not self._read_error_pending
+            and float(self._clock()) - self._last_hash_check < self._replica_check_seconds
+        ):
             return
+        self._replica_lock.acquire()
         try:
             fingerprint = _state_fingerprint(self._path)
             if fingerprint is None:

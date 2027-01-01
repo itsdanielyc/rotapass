@@ -483,3 +483,84 @@ def test_cli_replica_check_seconds_minimum(tmp_path, monkeypatch):
         cli_main(["serve", "--replica", "--replica-check-seconds", "0.05", "--state", str(state)])
     assert cli_main(["serve", "--replica", "--replica-check-seconds", "0.5", "--state", str(state)]) == 0
     assert "app" in captured
+
+
+def test_request_waits_for_a_reload_in_progress(tmp_path):
+    # Another request is mid-reload (holding the reload lock) when the
+    # primary retires: a request now must wait and see the new floor,
+    # never answer "current" with the old one.
+    clock = _FakeClock()
+    pair = _make_pair(tmp_path, clock=clock)
+    rotate(pair.primary)
+    assert pair.replica.get("/v1/health").json()["epoch"] == 1
+    pair.replica_ks._replica_lock.acquire()
+    pair.primary_ks.retire(1)
+    clock.advance(5)
+    release = threading.Timer(0.3, pair.replica_ks._replica_lock.release)
+    release.start()
+    body = pair.replica.get("/v1/health").json()
+    release.join()
+    assert body["min_creation_epoch"] == 1
+    assert body["state"] == "current"
+
+
+def test_first_refresh_after_enable_always_hashes(tmp_path, monkeypatch):
+    from rotapass.service import keystore as keystore_module
+
+    master = generate_master_key()
+    state = tmp_path / "state.bin"
+    Keystore.create(state, master)
+    ks = Keystore.load(state, master)
+    reads = {"n": 0}
+    real_read = keystore_module._read_state_bytes
+
+    def counting(path):
+        reads["n"] += 1
+        return real_read(path)
+
+    monkeypatch.setattr(keystore_module, "_read_state_bytes", counting)
+    ks.enable_replica(check_seconds=3600)
+    ks.refresh_from_disk()
+    assert reads["n"] == 1
+
+
+def test_create_does_not_pair_a_replaced_file_with_its_snapshot(tmp_path, monkeypatch):
+    # The file is replaced (by a valid epoch-1 state) while create() is
+    # finishing; the replica must end up on what is on disk, not report
+    # epoch 0 as current forever.
+    master = generate_master_key()
+    other = tmp_path / "other.bin"
+    other_ks = Keystore.create(other, master)
+    other_ks.rotate()
+    state = tmp_path / "state.bin"
+    real_append = Keystore._append_planned
+
+    def swap_then_append(self, lines):
+        real_append(self, lines)
+        if self._path == state:
+            state.write_bytes(other.read_bytes())
+
+    monkeypatch.setattr(Keystore, "_append_planned", swap_then_append)
+    ks = Keystore.create(state, master)
+    monkeypatch.setattr(Keystore, "_append_planned", real_append)
+    ks.enable_replica(check_seconds=3600)
+    ks.refresh_from_disk()
+    assert ks.epoch == 1
+
+
+def test_corrupt_bytes_touched_are_not_decrypted_again(tmp_path, monkeypatch):
+    pair = _make_pair(tmp_path)
+    calls = {"n": 0}
+    real_decrypt = Keystore._decrypt
+
+    def counting(data, master):
+        calls["n"] += 1
+        return real_decrypt(data, master)
+
+    monkeypatch.setattr(Keystore, "_decrypt", staticmethod(counting))
+    pair.state.write_bytes(b"corrupt-bytes-one!")
+    assert pair.replica.get("/v1/health").json()["state"] == "stale"
+    st = pair.state.stat()
+    os.utime(pair.state, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))  # stat moves, bytes same
+    assert pair.replica.get("/v1/health").json()["state"] == "stale"
+    assert calls["n"] == 1
