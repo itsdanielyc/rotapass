@@ -372,8 +372,9 @@ class _ReplicaRefreshMiddleware:
     ``create_app`` still refreshes — the app and the keystore cannot
     disagree about the role.  The check (one ``os.stat``, a read+hash
     only when the stat moved or the check interval elapsed) runs in a
-    thread, so concurrent requests are not blocked behind a reload:
-    they use the current snapshot.  ``refresh_from_disk`` never raises."""
+    thread.  While a reload is in progress, or when one is due, a request
+    waits for it rather than answer from an older snapshot; otherwise it
+    costs one ``os.stat``.  ``refresh_from_disk`` never raises."""
 
     def __init__(self, app: Any, keystore: Keystore) -> None:
         self._app = app

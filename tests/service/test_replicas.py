@@ -564,3 +564,36 @@ def test_corrupt_bytes_touched_are_not_decrypted_again(tmp_path, monkeypatch):
     os.utime(pair.state, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))  # stat moves, bytes same
     assert pair.replica.get("/v1/health").json()["state"] == "stale"
     assert calls["n"] == 1
+
+
+def test_request_during_a_periodic_reload_waits_for_it(tmp_path, monkeypatch):
+    # Same-stat retire picked up by a periodic reload: a request arriving
+    # while that reload is still decrypting must wait, not answer "current"
+    # with the old floor.
+    from rotapass.service import keystore as keystore_module
+
+    clock = _FakeClock()
+    pair = _make_pair(tmp_path, clock=clock)
+    rotate(pair.primary)
+    assert pair.replica.get("/v1/health").json()["epoch"] == 1
+    frozen = keystore_module._state_fingerprint(pair.state)
+    monkeypatch.setattr(keystore_module, "_state_fingerprint", lambda path: frozen)
+    pair.primary_ks.retire(1)
+    clock.advance(5)
+    entered, release = threading.Event(), threading.Event()
+    real_load = Keystore.load_bytes
+
+    def slow_load(path, master, data):
+        entered.set()
+        release.wait(5)
+        return real_load(path, master, data)
+
+    monkeypatch.setattr(Keystore, "load_bytes", staticmethod(slow_load))
+    reloader = threading.Thread(target=pair.replica_ks.refresh_from_disk)
+    reloader.start()
+    assert entered.wait(5)
+    threading.Timer(0.3, release.set).start()
+    body = pair.replica.get("/v1/health").json()
+    reloader.join(5)
+    assert body["min_creation_epoch"] == 1
+    assert body["state"] == "current"

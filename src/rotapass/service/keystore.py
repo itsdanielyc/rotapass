@@ -781,9 +781,9 @@ class Keystore:
 
         ``check_seconds`` bounds how long a same-stat change can go
         unnoticed (the periodic content hash); ``clock`` is injectable
-        for tests.  The content hash/stat recorded by ``load`` (or
-        ``create``) are kept, so the snapshot already serving is the
-        baseline the first refresh compares against."""
+        for tests.  The content hash/stat recorded by ``load`` are the
+        baseline (``create`` records none); the first refresh after
+        enabling always reads and hashes the file."""
         if isinstance(check_seconds, bool):
             raise ValueError("replica check interval must be at least 0.1 seconds")
         try:
@@ -845,7 +845,8 @@ class Keystore:
             return
         quick = _state_fingerprint(self._path)
         if (
-            quick is not None
+            not self._replica_lock.locked()  # a reload in progress is waited for
+            and quick is not None
             and quick == self._state_stat
             and not self._read_error_pending
             and float(self._clock()) - self._last_hash_check < self._replica_check_seconds
