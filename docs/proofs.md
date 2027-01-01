@@ -28,6 +28,8 @@ lists the items relevant to that theorem. The numbered statements
 mirror the design brief; where the brief was wrong or imprecise, the
 Lean statement is the corrected one and the section says so.
 
+![What the Lean proofs cover: six facts proved; lattice hardness, the Python code, noise failure odds and constant time are not proved and are covered other ways or not promised](../assets/proofs.svg)
+
 ## 1. Key-switch correctness
 
 **Claim.** In any commutative ring `R`, for module vectors over `R`

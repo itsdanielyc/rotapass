@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 440" width="960" height="440" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" role="img" aria-labelledby="t d">
+  <title id="t">What the Lean proofs cover, and what they don't</title>
+  <desc id="d">Six facts the design relies on are proved in Lean. Lattice hardness, the Python code, noise failure odds and constant-time behaviour are not proved; each is checked another way or not promised.</desc>
+  <rect x="1" y="1" width="958" height="438" rx="16" fill="#ffffff" stroke="#e2e8f0" stroke-width="2"/>
+  <text x="40" y="50" font-size="22" font-weight="700" fill="#0f172a">What the Lean proofs cover, and what they don't</text>
+
+  <!-- proved -->
+  <rect x="40" y="76" width="470" height="300" rx="12" fill="#f0fdf4" stroke="#bbf7d0" stroke-width="2"/>
+  <text x="62" y="108" font-size="16" font-weight="700" fill="#15803d">✓ Proved in Lean, machine-checked</text>
+  <g font-size="14" fill="#1e293b">
+    <text x="62" y="146"><tspan font-weight="700">1</tspan>  A key change moves a record to the new key correctly</text>
+    <text x="62" y="184"><tspan font-weight="700">2</tspan>  Numbers split into base-256 digits and back exactly</text>
+    <text x="62" y="222"><tspan font-weight="700">3</tspan>  Stepping back one key gives exactly the old secret</text>
+    <text x="62" y="260"><tspan font-weight="700">4</tspan>  Decoding is right whenever the noise is under the limit</text>
+    <text x="62" y="298"><tspan font-weight="700">5</tspan>  Shrinking records (format v2) stays within its error bound</text>
+    <text x="62" y="336"><tspan font-weight="700">6</tspan>  The fast FFT maths stays inside its number range</text>
+  </g>
+
+  <!-- not proved -->
+  <rect x="530" y="76" width="390" height="300" rx="12" fill="#f8fafc" stroke="#cbd5e1" stroke-width="2"/>
+  <text x="552" y="108" font-size="16" font-weight="700" fill="#475569">Not proved, and how it is covered</text>
+  <g font-size="14" fill="#1e293b">
+    <text x="552" y="146" font-weight="700">That the lattice problem is hard</text>
+    <text x="552" y="166" fill="#475569">strength estimated with the lattice estimator</text>
+    <text x="552" y="204" font-weight="700">That the Python code matches the maths</text>
+    <text x="552" y="224" fill="#475569">tests and known-answer fingerprints</text>
+    <text x="552" y="262" font-weight="700">The odds of a noise failure</text>
+    <text x="552" y="282" fill="#475569">estimated by scripts/noise_budget.py</text>
+    <text x="552" y="320" font-weight="700">Constant-time behaviour</text>
+    <text x="552" y="340" fill="#475569">not promised</text>
+  </g>
+
+  <text x="40" y="410" font-size="14" fill="#1e293b"><tspan font-weight="700">CI rebuilds the proofs</tspan> and fails on any unfinished proof (sorry or admit), any axiom, or native_decide.</text>
+</svg>

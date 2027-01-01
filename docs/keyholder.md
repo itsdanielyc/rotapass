@@ -113,6 +113,8 @@ start against a missing state file rather than inventing one.
 
 ## Login attempt limits
 
+![Login attempt limits: each user has 10 tries that refill one a minute; a device that logged the user in before can still get in after an attacker empties the bucket](../assets/login-limits.svg)
+
 Online password guessing through `/v1/verify` is throttled by default:
 
 - **Per user:** each verify attempt reserves one token from the user's
@@ -308,6 +310,8 @@ records, so no rekey pass is needed for it:
 
 ## Rotating keys
 
+![Changing the key: rotate, then rekey every record until a pass changes nothing, then retire the old keys](../assets/rotation.svg)
+
 Planned rotation (compromise response or routine hygiene) is three
 steps, in this order:
 
@@ -393,6 +397,8 @@ in the state file — they are still needed to bring records forward and
 to re-derive older secrets during verification/rekey.
 
 ## Running more than one copy
+
+![One primary reads and writes the shared state file; read-only replicas pick up key changes within a second and refuse rotate and retire](../assets/replicas.svg)
 
 Run one primary `serve` (exactly as above: it holds the state lock and
 is the only writer) plus any number of replicas,
@@ -577,6 +583,8 @@ returns the same events plus a `verified` flag — see `docs/api.md`.
   holder, including every older epoch (see below).
 
 ## What is and is not protected
+
+![What happens if something goes wrong: seven failures, what an attacker can do, and what you do](../assets/what-if.svg)
 
 **Protected against a database-only leak.** The stored record is not a
 password hash an attacker can grind offline: verifying a guess requires
