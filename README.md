@@ -21,7 +21,8 @@ does not reveal the new one. Any language can call it over HTTP.
 
 ## What it gives you
 
-- **Records:** 2.0 KB per user (1,993 raw bytes; 2,705 characters as stored).
+- **Records:** a 1,993-byte record inside a 2,025-byte envelope, 2,705
+  characters as stored, per user.
 - **Rotation:** one 11.5 KB public update moves every record to the new key.
   The procedure is rotate → rekey all records → retire the old epochs, and none
   of it needs a password.
@@ -31,7 +32,7 @@ does not reveal the new one. Any language can call it over HTTP.
 - **API:** `register`, `verify`, `rotate`, `apply`, `rekey`, `retire`,
   `tokens`, `health`. There are separate app and admin bearer tokens, an
   encrypted state file, and size and concurrency limits.
-- **Replicas:** one primary plus any number of read-only replicas (`serve --replica`) can share one state file; replicas pick up rotations/retires automatically and refuse key changes with `409`.
+- **Replicas:** one primary plus any number of read-only replicas (`uv run rotapass serve --replica`) can share one state file; replicas pick up rotations/retires automatically and refuse key changes with `409`.
 
 - **Login throttling:** failed logins are limited per user by default
   (10 failures, then `429` with `Retry-After`, refilling one token per
@@ -46,14 +47,36 @@ does not reveal the new one. Any language can call it over HTTP.
 
 Requires Python 3.10 or newer and [uv](https://docs.astral.sh/uv/).
 
+Commands are for a POSIX shell (Linux/macOS, or Git Bash/WSL on Windows).
+After `uv sync` on the host, prefix host rotapass commands with `uv run`
+(as below); bare `rotapass` is used only inside the Docker image.
+
 ```sh
 uv sync
 uv run pytest -q    # test suite
 uv run ruff check src tests scripts && uv run mypy   # lint and types
 
+# Placeholder tokens: replace both with distinct random secrets
+# (at least 32 printable, non-space ASCII characters each).
 export ROTAPASS_MASTER_KEY="$(uv run rotapass gen-master-key)"
 export ROTAPASS_API_TOKEN="replace-with-at-least-32-random-characters"
 export ROTAPASS_ADMIN_TOKEN="replace-with-a-different-32-plus-char-secret"
+uv run rotapass init  --state ./state.bin
+uv run rotapass serve --state ./state.bin --host 127.0.0.1 --port 8000
+```
+
+PowerShell equivalent of the block above:
+
+```powershell
+uv sync
+uv run pytest -q    # test suite
+uv run ruff check src tests scripts; if ($?) { uv run mypy }   # lint and types
+
+# Placeholder tokens: replace both with distinct random secrets
+# (at least 32 printable, non-space ASCII characters each).
+$env:ROTAPASS_MASTER_KEY = uv run rotapass gen-master-key
+$env:ROTAPASS_API_TOKEN = "replace-with-at-least-32-random-characters"
+$env:ROTAPASS_ADMIN_TOKEN = "replace-with-a-different-32-plus-char-secret"
 uv run rotapass init  --state ./state.bin
 uv run rotapass serve --state ./state.bin --host 127.0.0.1 --port 8000
 ```
@@ -64,7 +87,7 @@ model. A `Dockerfile` and `docker-compose.yml` are included; CI builds the image
 and runs `scripts/smoke_test.py` against it.
 
 **Back up the state file and the master key.** Losing either means every user
-must reset their password. The master key can be swapped offline with `rotapass change-master-key` and fetched from a secret manager via `ROTAPASS_MASTER_KEY_COMMAND` (see [docs/keyholder.md](docs/keyholder.md)).
+must reset their password. The master key can be swapped offline with `uv run rotapass change-master-key` and fetched from a secret manager via `ROTAPASS_MASTER_KEY_COMMAND` (see [docs/keyholder.md](docs/keyholder.md)).
 
 ## Where this came from
 

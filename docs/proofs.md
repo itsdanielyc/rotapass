@@ -44,9 +44,10 @@ b' - ⟪a', s_new⟫ = b - ⟪a, s_old⟫ - ∑_{i,j} d i j * e i j.
 `key_switch_correctness` (with `dotProd`, `switchedA`, `switchedB`).
 
 **Python.** `ModuleRCV.apply`,
-`src/rotapass/crypto/mrcv.py:1111-1125` (formula at `:753-754` in
-`_apply_body_slow` and `:776-777` in `_apply_with_specs`, called at
-`:1124`); token entries built in `_make_token` at `:610-614`.
+`src/rotapass/crypto/mrcv.py:1136-1150` (formula at `:748-749` in
+`_apply_body_slow` and `:771-772` in `_apply_with_specs`, called at
+`:1149`); token entries built in `_make_token` (`:588-612`, the beta
+entries at `:604-610`).
 
 **Not covered.** Polynomial multiplication in `R_q` (the inner
 products are abstracted to a dot product over the module components),
@@ -68,11 +69,11 @@ digits with that property for centred coefficients.
 `decompose_balanced` (via the one-step lemma `balanced_step`; digits
 are `balancedDigit`/`balancedNext`).
 
-**Python.** `_decompose`, `src/rotapass/crypto/mrcv.py:714-721`.
+**Python.** `_decompose`, `src/rotapass/crypto/mrcv.py:709-716`.
 
 **Not covered.** `_centred`'s reduction into `(-q/2, q/2]`, the
 equivalent bit-trick digit extraction in `_decompose_all`
-(`:724-737`), and NumPy array handling. The bound is sharp:
+(`:719-732`), and NumPy array handling. The bound is sharp:
 `|d2| = 64` occurs at `c = ±4190208`.
 
 ## 3. Backward secret derivation
@@ -88,9 +89,9 @@ does not match the secret; honest tokens always pass that check.
 `backward_round_general`, `backward_secret_65536`
 (quotient function `roundHalfAwayQuot`).
 
-**Python.** `_quot_from_coeffs`, `src/rotapass/crypto/mrcv.py:678-691`,
-used by `_derive_previous_secret` (`:651-675`) and
-`_derive_previous_centred` (`:694-711`).
+**Python.** `_quot_from_coeffs`, `src/rotapass/crypto/mrcv.py:673-686`,
+used by `_derive_previous_secret` (`:646-670`) and
+`_derive_previous_centred` (`:689-706`).
 
 **Not covered.** That the centred integer the Python code feeds to
 the rounding actually equals `e + 65536*s` (that uses the token
@@ -107,7 +108,7 @@ by “nearest of `0` and `⌊q/2⌋`, circular” (ties decode to `0`).
 **Lean.** [`lean/RotapassProofs/Decrypt.lean`](../lean/RotapassProofs/Decrypt.lean):
 `decryptBit_correct` (definitions `circDist`, `decryptBit`).
 
-**Python.** `_decrypt_poly_bits`, `src/rotapass/crypto/mrcv.py:886-893`.
+**Python.** `_decrypt_poly_bits`, `src/rotapass/crypto/mrcv.py:881-888`.
 
 **Correction to the brief.** The brief's condition `|n| < q/4`
 (`4*|n| < q`) is **false** as stated, at the boundary layer
