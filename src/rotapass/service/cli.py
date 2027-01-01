@@ -28,6 +28,56 @@ def _load_keystore(state: Path) -> Keystore:
     return Keystore.load(state, load_master_key_from_env())
 
 
+def _non_negative_int(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid integer value: {text!r}") from None
+    if value < 0:
+        raise argparse.ArgumentTypeError("value must be non-negative")
+    return value
+
+
+def _positive_int(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid integer value: {text!r}") from None
+    if value <= 0:
+        raise argparse.ArgumentTypeError("value must be positive")
+    return value
+
+
+def _limit_from_env(name: str, flag_value: int | None, default: int, *, positive: bool = False) -> int:
+    if flag_value is not None:
+        return flag_value
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        raise KeystoreError(f"{name} must be an integer") from None
+    if positive and value <= 0:
+        raise KeystoreError(f"{name} must be positive")
+    if not positive and value < 0:
+        raise KeystoreError(f"{name} must be non-negative")
+    return value
+
+
+def _serve_limit_kwargs(args: argparse.Namespace) -> dict[str, int]:
+    return {
+        "login_failures": _limit_from_env("ROTAPASS_LOGIN_FAILURES", args.login_failures, 10),
+        "login_refill_seconds": _limit_from_env(
+            "ROTAPASS_LOGIN_REFILL_SECONDS", args.login_refill_seconds, 60, positive=True
+        ),
+        "client_attempts": _limit_from_env("ROTAPASS_CLIENT_ATTEMPTS", args.client_attempts, 100),
+        "client_refill_seconds": _limit_from_env(
+            "ROTAPASS_CLIENT_REFILL_SECONDS", args.client_refill_seconds, 1, positive=True
+        ),
+    }
+
+
 def _check_tokens() -> tuple[str, str]:
     api = os.environ.get("ROTAPASS_API_TOKEN", "")
     admin = os.environ.get("ROTAPASS_ADMIN_TOKEN", "")
@@ -62,6 +112,35 @@ def main(argv: list[str] | None = None) -> int:
         choices=["owasp", "test"],
         default="owasp",
         help="Argon2id parameter set for new/refreshed records (default: owasp)",
+    )
+    p_serve.add_argument(
+        "--login-failures",
+        type=_non_negative_int,
+        default=None,
+        help=(
+            "failed logins allowed per user before 429 (0 disables; default 10, env ROTAPASS_LOGIN_FAILURES)"
+        ),
+    )
+    p_serve.add_argument(
+        "--login-refill-seconds",
+        type=_positive_int,
+        default=None,
+        help=("seconds per refilled failed-login token (default 60, env ROTAPASS_LOGIN_REFILL_SECONDS)"),
+    )
+    p_serve.add_argument(
+        "--client-attempts",
+        type=_non_negative_int,
+        default=None,
+        help=(
+            "verify/register attempts allowed per client before 429 "
+            "(0 disables; default 100, env ROTAPASS_CLIENT_ATTEMPTS)"
+        ),
+    )
+    p_serve.add_argument(
+        "--client-refill-seconds",
+        type=_positive_int,
+        default=None,
+        help=("seconds per refilled client-attempt token (default 1, env ROTAPASS_CLIENT_REFILL_SECONDS)"),
     )
 
     p_rotate = sub.add_parser("rotate", help="rotate to the next epoch offline (service stopped)")
@@ -117,6 +196,7 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "serve":
             api_token, admin_token = _check_tokens()
+            limit_kwargs = _serve_limit_kwargs(args)
             with acquire_state_lock(args.state):
                 ks = _load_keystore(args.state)
                 params = OWASP_MIN if args.argon2 == "owasp" else TEST_ONLY
@@ -125,6 +205,10 @@ def main(argv: list[str] | None = None) -> int:
                     api_token=api_token,
                     admin_token=admin_token,
                     argon_params=params,
+                    login_failures=limit_kwargs["login_failures"],
+                    login_refill_seconds=limit_kwargs["login_refill_seconds"],
+                    client_attempts=limit_kwargs["client_attempts"],
+                    client_refill_seconds=limit_kwargs["client_refill_seconds"],
                 )
                 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
                 import uvicorn
