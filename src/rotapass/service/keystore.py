@@ -210,11 +210,16 @@ def _run_master_key_command(command: str, var_name: str, *, timeout: float) -> b
     resolved = shutil.which(argv[0])
     if resolved is None:
         raise KeystoreError(f"master key command {var_name}: program not found: {argv[0]}")
+    resolved = os.path.abspath(resolved)
     argv = [resolved, *argv[1:]]
     if sys.platform == "win32" and resolved.lower().endswith((".bat", ".cmd")):
         # cmd.exe also parses the program path itself, so a batch file in a
         # directory such as C:\R&D would split at the "&".
-        if any(c in _BATCH_PATH_METACHARS for c in resolved):
+        # A path without spaces reaches cmd.exe unquoted, where "(", ")",
+        # ",", ";" and "=" also split it (C:\Program Files (x86)\... has
+        # spaces, is quoted, and is fine).
+        unsafe = _BATCH_PATH_METACHARS if " " in resolved else _BATCH_PATH_METACHARS + "(),;="
+        if any(c in unsafe for c in resolved):
             raise KeystoreError(
                 f"master key command {var_name}: batch-file path may not contain cmd metacharacters"
             )
@@ -594,6 +599,17 @@ class Keystore:
             return self._snapshot
 
 
+def _which_key_opens(path: Path, old_master_key: bytes, new_master_key: bytes) -> str:
+    """Describe which key the state file opens with now, by trying both."""
+    for key, name in ((new_master_key, "NEW"), (old_master_key, "OLD")):
+        try:
+            Keystore.load(path, key)
+        except Exception:
+            continue
+        return f"state file is now encrypted with the {name} key"
+    return "state file does not open with either key"
+
+
 def change_master_key(path: Path, old_master_key: bytes, new_master_key: bytes) -> Path:
     """Re-encrypt the state file at ``path`` under ``new_master_key``.
 
@@ -608,8 +624,8 @@ def change_master_key(path: Path, old_master_key: bytes, new_master_key: bytes) 
     re-raised wrapped with the backup path, a KeyboardInterrupt is
     re-raised with a ``backup_path`` attribute for the CLI, and any other
     exception is re-raised unchanged.  If the restore itself fails, the
-    KeystoreError says plainly that the state file is now encrypted with
-    the NEW key and names the backup under the OLD key.
+    KeystoreError says which key the state file opens with now (found by
+    trying both) and names the backup under the OLD key.
     """
     path = Path(path)
     if len(new_master_key) != _MASTER_KEY_LEN:
@@ -629,7 +645,6 @@ def change_master_key(path: Path, old_master_key: bytes, new_master_key: bytes) 
         backup = Path(f"{path}.bak-{timestamp}-{suffix}")
         suffix += 1
     atomic_write(backup, old_bytes)
-    persisted = False
     try:
         new_ks = Keystore(
             path,
@@ -645,7 +660,6 @@ def change_master_key(path: Path, old_master_key: bytes, new_master_key: bytes) 
             tuple(snap.key.issued_tokens),
             snap.min_creation_epoch,
         )
-        persisted = True
         verified = Keystore.load(path, new_master_key)
         if verified.snapshot() != snap:
             raise KeystoreError("state file changed unexpectedly while changing the master key")
@@ -653,11 +667,7 @@ def change_master_key(path: Path, old_master_key: bytes, new_master_key: bytes) 
         try:
             atomic_write(path, old_bytes)
         except BaseException as restore_exc:
-            where = (
-                "state file is now encrypted with the NEW key"
-                if persisted
-                else "state file may still be under the OLD key"
-            )
+            where = _which_key_opens(path, old_master_key, new_master_key)
             raise KeystoreError(
                 f"cannot change master key: {exc!r}; {where}; backup under the OLD key at {backup}"
             ) from restore_exc

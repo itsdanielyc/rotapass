@@ -611,5 +611,37 @@ def test_change_master_key_restore_failure_before_persist_does_not_claim_new_key
         change_master_key(state, old, new)
     msg = str(excinfo.value)
     assert "NEW key" not in msg
-    assert "may still be under the OLD key" in msg
+    assert "state file is now encrypted with the OLD key" in msg
     assert Keystore.load(state, old).epoch == 0
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows .cmd shim resolution")
+@pytest.mark.parametrize("dirname", ["pwn(x86)", "pwn=x", "pwn,x", "pwn;x"])
+def test_master_key_command_windows_spaceless_batch_path_delimiters_refused(tmp_path, monkeypatch, dirname):
+    marker = tmp_path / "marker.txt"
+    pwn_dir = tmp_path / "pwnbin"
+    pwn_dir.mkdir()
+    (pwn_dir / "pwn.cmd").write_bytes(b"@echo off\r\necho x > " + str(marker).encode() + b"\r\n")
+    tool_dir = tmp_path / dirname
+    tool_dir.mkdir()
+    master = generate_master_key()
+    (tool_dir / "rpkeyfetch.cmd").write_bytes(b"@echo off\r\n@echo " + base64.b64encode(master) + b"\r\n")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", str(pwn_dir) + os.pathsep + os.environ.get("PATH", ""))
+    if " " in str(tmp_path):
+        pytest.skip("temp path contains a space, so the batch path is quoted and safe")
+    # Relative path in the variable (";" cannot appear in a PATH entry).
+    command = shlex.quote(f"{dirname}/rpkeyfetch.cmd")
+    with pytest.raises(KeystoreError, match="batch-file path may not contain cmd metacharacters"):
+        load_master_key_from_env({"ROTAPASS_MASTER_KEY_COMMAND": command})
+    assert not marker.exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows .cmd shim resolution")
+def test_master_key_command_windows_batch_path_with_spaces_and_parens_loads(tmp_path, monkeypatch):
+    tool_dir = tmp_path / "Program Files (x86)" / "Cloud SDK" / "bin"
+    tool_dir.mkdir(parents=True)
+    master = generate_master_key()
+    (tool_dir / "rpkeyfetch.cmd").write_bytes(b"@echo off\r\n@echo " + base64.b64encode(master) + b"\r\n")
+    monkeypatch.setenv("PATH", str(tool_dir) + os.pathsep + os.environ.get("PATH", ""))
+    assert load_master_key_from_env({"ROTAPASS_MASTER_KEY_COMMAND": "rpkeyfetch"}) == master
