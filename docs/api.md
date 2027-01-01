@@ -122,7 +122,10 @@ simply fail verification later. At most 1000 records per call, each
 entry a string of at most 64 KiB (anything else is a `400` for the
 whole request). Run this over
 every stored record after a rotation, before `/v1/retire` — see
-`docs/keyholder.md` ("Rotating keys").
+`docs/keyholder.md` ("Rotating keys"). Rekey is reliable for records
+carried through at most 16 rotations since they were created, rekeyed
+or refreshed; an older record may land in `failed` (its user can still
+log in, and the login refreshes it).
 
 ### `POST /v1/retire` (admin token)
 
