@@ -7,6 +7,9 @@ change the stored record format.
 ## Unreleased
 
 ### Changed
+- Docs: the README explains why rotapass exists and what happens when
+  something goes wrong, and the README, API guide, operator guide and
+  proofs page gain diagrams (`assets/*.svg`).
 - Docs: apps must save a refreshed record with a compare-and-swap
   (`UPDATE ... WHERE id = ? AND record = <record sent>`), and the rekey
   pass must retry a write that a login got to first. Password changes

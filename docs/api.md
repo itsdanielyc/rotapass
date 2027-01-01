@@ -290,6 +290,8 @@ curl -s -X POST $BASE/v1/apply \
 
 ## Client snippets
 
+![A login: read the record, verify it, and save any updated record only if the stored one is unchanged](../assets/login-save.svg)
+
 The app-side contract in every language: store one record string per
 user; on register save the returned record; on login, if verify returns
 a `record`, save it in place of the old one before responding — **but

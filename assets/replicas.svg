@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 460" width="960" height="460" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" role="img" aria-labelledby="t d">
+  <title id="t">Running more than one copy</title>
+  <desc id="d">One primary copy reads and writes the shared state file. Any number of read-only replicas read it, pick up key changes within a second, and refuse rotate and retire.</desc>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0 0L10 5L0 10z" fill="#475569"/>
+    </marker>
+  </defs>
+  <rect x="1" y="1" width="958" height="458" rx="16" fill="#ffffff" stroke="#e2e8f0" stroke-width="2"/>
+  <text x="40" y="50" font-size="22" font-weight="700" fill="#0f172a">Running more than one copy</text>
+
+  <!-- primary -->
+  <rect x="40" y="90" width="250" height="190" rx="12" fill="#0891b2"/>
+  <text x="165" y="124" text-anchor="middle" font-size="17" font-weight="700" fill="#ffffff">Primary (exactly one)</text>
+  <text x="165" y="150" text-anchor="middle" font-size="12" font-family="ui-monospace, Consolas, monospace" fill="#cffafe">rotapass serve</text>
+  <text x="62" y="186" font-size="14" fill="#ffffff">• reads and writes the file</text>
+  <text x="62" y="210" font-size="14" fill="#ffffff">• holds the lock</text>
+  <text x="62" y="234" font-size="14" fill="#ffffff">• the only one that can</text>
+  <text x="76" y="256" font-size="14" fill="#ffffff">rotate and retire</text>
+
+  <!-- shared file -->
+  <rect x="365" y="120" width="220" height="130" rx="12" fill="#f8fafc" stroke="#cbd5e1" stroke-width="2"/>
+  <text x="475" y="152" text-anchor="middle" font-size="16" font-weight="700" fill="#0f172a">Shared volume</text>
+  <rect x="387" y="168" width="176" height="30" rx="6" fill="#e2e8f0"/>
+  <text x="475" y="188" text-anchor="middle" font-size="13" font-family="ui-monospace, Consolas, monospace" fill="#334155">state file (encrypted)</text>
+  <rect x="387" y="206" width="176" height="30" rx="6" fill="#e2e8f0"/>
+  <text x="475" y="226" text-anchor="middle" font-size="13" font-family="ui-monospace, Consolas, monospace" fill="#334155">key-change log</text>
+
+  <line x1="294" y1="170" x2="361" y2="170" stroke="#475569" stroke-width="2" marker-end="url(#a)"/>
+  <line x1="361" y1="200" x2="294" y2="200" stroke="#475569" stroke-width="2" marker-end="url(#a)"/>
+  <text x="327" y="160" text-anchor="middle" font-size="12" fill="#334155">write</text>
+  <text x="327" y="218" text-anchor="middle" font-size="12" fill="#334155">read</text>
+
+  <!-- replicas -->
+  <rect x="686" y="102" width="250" height="190" rx="12" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="2"/>
+  <rect x="678" y="94" width="250" height="190" rx="12" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="2"/>
+  <rect x="670" y="86" width="250" height="190" rx="12" fill="#f8fafc" stroke="#94a3b8" stroke-width="2"/>
+  <text x="795" y="120" text-anchor="middle" font-size="17" font-weight="700" fill="#0f172a">Replicas (any number)</text>
+  <text x="795" y="146" text-anchor="middle" font-size="12" font-family="ui-monospace, Consolas, monospace" fill="#475569">rotapass serve --replica</text>
+  <text x="690" y="182" font-size="14" fill="#1e293b">• read only, no lock</text>
+  <text x="690" y="206" font-size="14" fill="#1e293b">• pick up key changes</text>
+  <text x="704" y="228" font-size="14" fill="#1e293b">within a second</text>
+  <text x="690" y="252" font-size="14" fill="#1e293b">• rotate / retire → 409</text>
+
+  <line x1="666" y1="185" x2="589" y2="185" stroke="#475569" stroke-width="2" marker-end="url(#a)"/>
+  <text x="628" y="175" text-anchor="middle" font-size="12" fill="#334155">read</text>
+
+  <!-- notes -->
+  <rect x="40" y="316" width="880" height="118" rx="10" fill="#f8fafc"/>
+  <text x="60" y="346" font-size="14" fill="#1e293b"><tspan font-weight="700">All copies answer logins and sign-ups</tspan> and need the same master key.</text>
+  <text x="60" y="372" font-size="14" fill="#1e293b"><tspan font-weight="700">A replica never goes backwards.</tspan> If the file looks older or broken, it keeps its last good copy and</text>
+  <text x="60" y="392" font-size="14" fill="#1e293b">/v1/health reports "stale". Alert on that and take the replica out of service.</text>
+  <text x="60" y="418" font-size="14" fill="#1e293b"><tspan font-weight="700">Login limits are per copy:</tspan> with N copies a user gets N × 10 tries. Route each user to one copy to keep 10.</text>
+</svg>

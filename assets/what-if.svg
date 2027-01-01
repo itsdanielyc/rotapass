@@ -1,0 +1,100 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 700" width="960" height="700" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" role="img" aria-labelledby="t d">
+  <title id="t">What happens if something goes wrong</title>
+  <desc id="d">Seven things that can go wrong, what an attacker can do in each case, and what you do about it.</desc>
+  <rect x="1" y="1" width="958" height="698" rx="16" fill="#ffffff" stroke="#e2e8f0" stroke-width="2"/>
+  <text x="40" y="50" font-size="22" font-weight="700" fill="#0f172a">What happens if something goes wrong</text>
+
+  <!-- legend -->
+  <circle cx="46" cy="78" r="6" fill="#16a34a"/><text x="58" y="83" font-size="13" fill="#334155">you're covered</text>
+  <circle cx="170" cy="78" r="6" fill="#d97706"/><text x="182" y="83" font-size="13" fill="#334155">damage is limited</text>
+  <circle cx="310" cy="78" r="6" fill="#dc2626"/><text x="322" y="83" font-size="13" fill="#334155">act now</text>
+
+  <!-- column headings -->
+  <text x="60" y="122" font-size="12" font-weight="700" fill="#64748b" letter-spacing="1">IF THIS HAPPENS</text>
+  <text x="340" y="122" font-size="12" font-weight="700" fill="#64748b" letter-spacing="1">WHAT AN ATTACKER CAN DO</text>
+  <text x="680" y="122" font-size="12" font-weight="700" fill="#64748b" letter-spacing="1">WHAT YOU DO</text>
+
+  <!-- row 1 green -->
+  <g transform="translate(0,136)">
+    <rect x="40" y="0" width="880" height="68" rx="10" fill="#f0fdf4"/>
+    <rect x="40" y="0" width="6" height="68" rx="3" fill="#16a34a"/>
+    <text x="60" y="30" font-size="15" font-weight="700" fill="#0f172a">Your database leaks</text>
+    <text x="60" y="50" font-size="13" fill="#475569">backup, SQL injection, a lost laptop</text>
+    <text x="340" y="30" font-size="14" fill="#1e293b">Nothing offline: each guess needs the key</text>
+    <text x="340" y="50" font-size="14" fill="#1e293b">inside rotapass, which it doesn't have.</text>
+    <text x="680" y="30" font-size="14" fill="#1e293b">No password resets needed.</text>
+    <text x="680" y="50" font-size="14" fill="#1e293b">Fix the leak.</text>
+  </g>
+
+  <!-- row 2 green -->
+  <g transform="translate(0,212)">
+    <rect x="40" y="0" width="880" height="68" rx="10" fill="#f0fdf4"/>
+    <rect x="40" y="0" width="6" height="68" rx="3" fill="#16a34a"/>
+    <text x="60" y="30" font-size="15" font-weight="700" fill="#0f172a">An old key leaks</text>
+    <text x="60" y="50" font-size="13" fill="#475569">one you have since rotated away</text>
+    <text x="340" y="30" font-size="14" fill="#1e293b">Can't work out the new key. Only records</text>
+    <text x="340" y="50" font-size="14" fill="#1e293b">not yet moved to the new key are exposed.</text>
+    <text x="680" y="30" font-size="14" fill="#1e293b">Rekey every record, then</text>
+    <text x="680" y="50" font-size="14" fill="#1e293b">retire the old key.</text>
+  </g>
+
+  <!-- row 3 amber -->
+  <g transform="translate(0,288)">
+    <rect x="40" y="0" width="880" height="68" rx="10" fill="#fffbeb"/>
+    <rect x="40" y="0" width="6" height="68" rx="3" fill="#d97706"/>
+    <text x="60" y="30" font-size="15" font-weight="700" fill="#0f172a">Your app server is broken into</text>
+    <text x="60" y="50" font-size="13" fill="#475569">or its rotapass API token is stolen</text>
+    <text x="340" y="30" font-size="14" fill="#1e293b">Can try guesses online (10 per user, then</text>
+    <text x="340" y="50" font-size="14" fill="#1e293b">one a minute) and see passwords typed in.</text>
+    <text x="680" y="30" font-size="14" fill="#1e293b">Fix the break-in, replace
+    <text x="680" y="50" font-size="14" fill="#1e293b">the API token, restart.</text>
+  </g>
+
+  <!-- row 4 amber -->
+  <g transform="translate(0,364)">
+    <rect x="40" y="0" width="880" height="68" rx="10" fill="#fffbeb"/>
+    <rect x="40" y="0" width="6" height="68" rx="3" fill="#d97706"/>
+    <text x="60" y="30" font-size="15" font-weight="700" fill="#0f172a">The new maths is broken</text>
+    <text x="60" y="50" font-size="13" fill="#475569">ModuleRCV is unaudited research</text>
+    <text x="340" y="30" font-size="14" fill="#1e293b">Each record falls back to a normal salted</text>
+    <text x="340" y="50" font-size="14" fill="#1e293b">Argon2id hash: the usual protection.</text>
+    <text x="680" y="30" font-size="14" fill="#1e293b">Treat it like an ordinary</text>
+    <text x="680" y="50" font-size="14" fill="#1e293b">password-hash leak.</text>
+  </g>
+
+  <!-- row 5 amber -->
+  <g transform="translate(0,440)">
+    <rect x="40" y="0" width="880" height="68" rx="10" fill="#fffbeb"/>
+    <rect x="40" y="0" width="6" height="68" rx="3" fill="#d97706"/>
+    <text x="60" y="30" font-size="15" font-weight="700" fill="#0f172a">Your app saves records carelessly</text>
+    <text x="60" y="50" font-size="13" fill="#475569">overwrites a newer record with an older one</text>
+    <text x="340" y="30" font-size="14" fill="#1e293b">No attacker needed: that user can be</text>
+    <text x="340" y="50" font-size="14" fill="#1e293b">locked out after the old key is retired.</text>
+    <text x="680" y="30" font-size="14" fill="#1e293b">Save only if unchanged</text>
+    <text x="680" y="50" font-size="14" fill="#1e293b">(see docs/api.md).</text>
+  </g>
+
+  <!-- row 6 red -->
+  <g transform="translate(0,516)">
+    <rect x="40" y="0" width="880" height="68" rx="10" fill="#fef2f2"/>
+    <rect x="40" y="0" width="6" height="68" rx="3" fill="#dc2626"/>
+    <text x="60" y="30" font-size="15" font-weight="700" fill="#0f172a">rotapass's key is stolen</text>
+    <text x="60" y="50" font-size="13" fill="#475569">state file + master key, or the live server</text>
+    <text x="340" y="30" font-size="14" fill="#1e293b">With your database too: can guess offline,</text>
+    <text x="340" y="50" font-size="14" fill="#1e293b">slowed only by Argon2id. Old keys exposed.</text>
+    <text x="680" y="30" font-size="14" fill="#1e293b">Rotate, rekey, retire at once.</text>
+    <text x="680" y="50" font-size="14" fill="#1e293b">Reset any record you can't rekey.</text>
+  </g>
+
+  <!-- row 7 red -->
+  <g transform="translate(0,592)">
+    <rect x="40" y="0" width="880" height="68" rx="10" fill="#fef2f2"/>
+    <rect x="40" y="0" width="6" height="68" rx="3" fill="#dc2626"/>
+    <text x="60" y="30" font-size="15" font-weight="700" fill="#0f172a">The state file or master key is lost</text>
+    <text x="60" y="50" font-size="13" fill="#475569">disk failure, deleted by mistake</text>
+    <text x="340" y="30" font-size="14" fill="#1e293b">No attacker needed: nobody can log in.</text>
+    <text x="340" y="50" font-size="14" fill="#1e293b">There is no way to recover them.</text>
+    <text x="680" y="30" font-size="14" fill="#1e293b">Restore from separate, tested</text>
+    <text x="680" y="50" font-size="14" fill="#1e293b">backups, or every user resets.</text>
+  </g>
+</svg>
