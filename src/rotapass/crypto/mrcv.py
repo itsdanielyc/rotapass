@@ -509,11 +509,6 @@ def _message_digest(uid: bytes, x: bytes) -> bytes:
     return hashlib.sha256(_len_prefixed(uid) + x).digest()
 
 
-def _message_poly(uid: bytes, x: bytes) -> np.ndarray:
-    digest = _message_digest(uid, x)
-    return np.unpackbits(np.frombuffer(digest, dtype=np.uint8)).astype(np.int64)
-
-
 def _message_bits_from_digest(digest: bytes) -> np.ndarray:
     return np.unpackbits(np.frombuffer(bytes(digest), dtype=np.uint8)).astype(np.int64)
 

@@ -120,10 +120,6 @@ class StateFileLock:
         self._lock_path = Path(str(path) + ".lock")
         self._fd: int | None = None
 
-    @property
-    def lock_path(self) -> Path:
-        return self._lock_path
-
     def acquire(self) -> StateFileLock:
         if self._fd is not None:
             return self
