@@ -645,3 +645,42 @@ def test_master_key_command_windows_batch_path_with_spaces_and_parens_loads(tmp_
     (tool_dir / "rpkeyfetch.cmd").write_bytes(b"@echo off\r\n@echo " + base64.b64encode(master) + b"\r\n")
     monkeypatch.setenv("PATH", str(tool_dir) + os.pathsep + os.environ.get("PATH", ""))
     assert load_master_key_from_env({"ROTAPASS_MASTER_KEY_COMMAND": "rpkeyfetch"}) == master
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows .cmd shim resolution")
+@pytest.mark.parametrize("space", ["\u00a0", "\u2003", "\u3000", "\u202f"])
+def test_master_key_command_windows_unicode_space_in_batch_path_refused(tmp_path, monkeypatch, space):
+    # cmd.exe splits the program token at a Unicode space that
+    # list2cmdline does not quote, running "<prefix>.cmd" instead.
+    marker = tmp_path / "marker.txt"
+    (tmp_path / "pwn.cmd").write_bytes(b"@echo off\r\necho x > " + str(marker).encode() + b"\r\n")
+    tool_dir = tmp_path / f"pwn{space}x"
+    tool_dir.mkdir()
+    master = generate_master_key()
+    (tool_dir / "rpkeyfetch.cmd").write_bytes(b"@echo off\r\n@echo " + base64.b64encode(master) + b"\r\n")
+    monkeypatch.chdir(tmp_path)
+    if " " in str(tmp_path):
+        pytest.skip("temp path contains an ASCII space, so the batch path is quoted")
+    command = shlex.quote(str(tool_dir / "rpkeyfetch.cmd"))
+    with pytest.raises(KeystoreError, match="batch-file path may not contain cmd metacharacters"):
+        load_master_key_from_env({"ROTAPASS_MASTER_KEY_COMMAND": command})
+    assert not marker.exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows .cmd shim resolution")
+def test_master_key_command_windows_unicode_space_in_batch_argument_refused(tmp_path, monkeypatch):
+    master = generate_master_key()
+    shim_dir = _write_cmd_shim(tmp_path, base64.b64encode(master).decode())
+    monkeypatch.setenv("PATH", str(shim_dir) + os.pathsep + os.environ.get("PATH", ""))
+    with pytest.raises(KeystoreError, match="batch-file arguments may not contain cmd metacharacters"):
+        load_master_key_from_env({"ROTAPASS_MASTER_KEY_COMMAND": "rpkeyfetch a\u00a0b"})
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows .cmd shim resolution")
+def test_master_key_command_windows_non_ascii_letters_in_batch_path_load(tmp_path, monkeypatch):
+    tool_dir = tmp_path / "José" / "bin"
+    tool_dir.mkdir(parents=True)
+    master = generate_master_key()
+    (tool_dir / "rpkeyfetch.cmd").write_bytes(b"@echo off\r\n@echo " + base64.b64encode(master) + b"\r\n")
+    monkeypatch.setenv("PATH", str(tool_dir) + os.pathsep + os.environ.get("PATH", ""))
+    assert load_master_key_from_env({"ROTAPASS_MASTER_KEY_COMMAND": "rpkeyfetch"}) == master

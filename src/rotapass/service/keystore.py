@@ -65,7 +65,23 @@ _MASTER_KEY_COMMAND_TIMEOUT = 30.0
 # cmd.exe even with shell=False on Windows, so these in an argument would
 # be interpreted instead of passed literally.
 _BATCH_METACHARS = '&|<>^%"!'
-_BATCH_PATH_METACHARS = _BATCH_METACHARS + "\r\n"  # not "()": C:\\Program Files (x86) is common
+# Batch-file paths are checked against an allowlist instead: letters
+# and digits (any script), ASCII space, and this punctuation. "(),;=" split
+# an unquoted path, so they are allowed only when the path contains an
+# ASCII space (then it is quoted, e.g. C:\\Program Files (x86)\\...).
+_BATCH_PATH_PUNCT = "\\/:._-~@#$+'[]{}"
+_BATCH_PATH_PUNCT_QUOTED = "(),;="
+
+
+def _batch_path_ok(path: str) -> bool:
+    allowed = _BATCH_PATH_PUNCT + (_BATCH_PATH_PUNCT_QUOTED if " " in path else "")
+    return all(c.isalnum() or c == " " or c in allowed for c in path)
+
+
+def _batch_arg_ok(arg: str) -> bool:
+    # Metacharacters would be interpreted; Unicode whitespace is refused so
+    # cmd.exe cannot split on something list2cmdline does not quote.
+    return not any(c in _BATCH_METACHARS or (c.isspace() and c not in " \t") for c in arg)
 
 
 class KeystoreError(Exception):
@@ -213,17 +229,13 @@ def _run_master_key_command(command: str, var_name: str, *, timeout: float) -> b
     resolved = os.path.abspath(resolved)
     argv = [resolved, *argv[1:]]
     if sys.platform == "win32" and resolved.lower().endswith((".bat", ".cmd")):
-        # cmd.exe also parses the program path itself, so a batch file in a
-        # directory such as C:\R&D would split at the "&".
-        # A path without spaces reaches cmd.exe unquoted, where "(", ")",
-        # ",", ";" and "=" also split it (C:\Program Files (x86)\... has
-        # spaces, is quoted, and is fine).
-        unsafe = _BATCH_PATH_METACHARS if " " in resolved else _BATCH_PATH_METACHARS + "(),;="
-        if any(c in unsafe for c in resolved):
+        # cmd.exe also parses the program path itself (C:\R&D, a Unicode
+        # space, or an unquoted "(" would split it), hence the allowlist.
+        if not _batch_path_ok(resolved):
             raise KeystoreError(
                 f"master key command {var_name}: batch-file path may not contain cmd metacharacters"
             )
-        if any(c in _BATCH_METACHARS or c in "\r\n" for arg in argv[1:] for c in arg):
+        if not all(_batch_arg_ok(arg) for arg in argv[1:]):
             raise KeystoreError(
                 f"master key command {var_name}: batch-file arguments may not contain cmd metacharacters"
             )
