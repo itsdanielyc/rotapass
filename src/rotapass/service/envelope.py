@@ -20,11 +20,11 @@ from __future__ import annotations
 import base64
 import binascii
 import struct
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Sequence
 
-from ..mrcv import ModuleRCV
 from ..hashing import Argon2Params
+from ..mrcv import ModuleRCV
 
 __all__ = [
     "ENVELOPE_PREFIX",

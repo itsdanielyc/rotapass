@@ -30,13 +30,14 @@ import os
 import sys
 import tempfile
 import threading
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from ..mrcv import MRCVKey, ModuleRCV
+from ..mrcv import ModuleRCV, MRCVKey
 
 __all__ = [
     "KeystoreError",
@@ -97,7 +98,7 @@ class StateFileLock:
     def lock_path(self) -> Path:
         return self._lock_path
 
-    def acquire(self) -> "StateFileLock":
+    def acquire(self) -> StateFileLock:
         if self._fd is not None:
             return self
         parent = self._lock_path.parent
@@ -144,7 +145,7 @@ class StateFileLock:
         finally:
             os.close(fd)
 
-    def __enter__(self) -> "StateFileLock":
+    def __enter__(self) -> StateFileLock:
         return self.acquire()
 
     def __exit__(self, *exc: object) -> None:
@@ -180,7 +181,7 @@ def decode_master_key(text: str) -> bytes:
     return raw
 
 
-def load_master_key_from_env(env: dict[str, str] | None = None) -> bytes:
+def load_master_key_from_env(env: Mapping[str, str] | None = None) -> bytes:
     """Master key from ROTAPASS_MASTER_KEY_FILE if set, else ROTAPASS_MASTER_KEY."""
     env = os.environ if env is None else env
     path = env.get("ROTAPASS_MASTER_KEY_FILE")

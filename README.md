@@ -35,11 +35,12 @@ must still throttle logins.
 
 ## Quick start
 
-Requires Python 3.14 and [uv](https://docs.astral.sh/uv/).
+Requires Python 3.10 or newer and [uv](https://docs.astral.sh/uv/).
 
 ```sh
 uv sync
 uv run pytest -q    # test suite
+uv run ruff check src tests scripts && uv run mypy   # lint and types
 
 export ROTAPASS_MASTER_KEY="$(uv run rotapass gen-master-key)"
 export ROTAPASS_API_TOKEN="replace-with-at-least-32-random-characters"
@@ -50,8 +51,8 @@ uv run rotapass serve --state ./state.bin --host 127.0.0.1 --port 8000
 
 Then see [docs/api.md](docs/api.md) for curl, Node, PHP and Go examples, and
 [docs/keyholder.md](docs/keyholder.md) for rotation, backups and the threat
-model. A `Dockerfile` and `docker-compose.yml` are included (not yet built in
-CI).
+model. A `Dockerfile` and `docker-compose.yml` are included; CI builds the image
+and runs `scripts/smoke_test.py` against it.
 
 **Back up the state file and the master key.** Losing either means every user
 must reset their password.
