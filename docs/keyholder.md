@@ -256,9 +256,10 @@ records, so no rekey pass is needed for it:
 3. Run `rotapass change-master-key --state /var/lib/rotapass/state.bin`.
    It refuses if the new key equals the current one, writes a backup of
    the old file next to it as `<state>.bak-<UTC timestamp>` (still
-   encrypted under the old key) before replacing it, re-encrypts the
-   state atomically under the new key with a fresh nonce, verifies the
-   new file loads with the new key, and prints the backup path before
+   encrypted under the old key) before replacing it, re-MACs the
+   key-change log under the new key (see "Key-change log"), re-encrypts
+   the state atomically under the new key with a fresh nonce, verifies
+   the new file loads with the new key, and prints the backup path before
    exiting 0.
 4. Start the service again with **only the new key** configured as its
    master-key source.
@@ -335,6 +336,51 @@ rotation: each request works on one immutable snapshot of the key
 (epoch, tokens, retirement floor and secret together). Old tokens stay
 in the state file — they are still needed to bring records forward and
 to re-derive older secrets during verification/rekey.
+
+## Key-change log
+
+Every admin operation that changes key state is recorded in an
+append-only log next to the state file, `<state>.log` (JSON Lines, one
+event per line). `init` creates it; HTTP and offline `rotate`/`retire`,
+and `change-master-key`, each append one line — but only after the state
+change they describe has persisted, so the log never claims a change
+that did not happen. (A `retire` to the current floor changes nothing
+and writes no line.) Each event has `seq` (1, 2, …), `time` (UTC
+ISO-8601), `event`, the resulting `epoch` and `min_creation_epoch`, the
+path (`via`: `http` or `cli`), and `mac`. No secrets, tokens or user
+data are ever written to it.
+
+`mac` makes the log tamper-evident: it is the hex of HMAC-SHA256 under a
+log key derived from the master key with HKDF-SHA256 (no salt,
+`info=b"rotapass key-change log v1"`), over the canonical JSON of the
+other fields (sorted keys, compact separators) followed by the previous
+line's raw `mac` bytes (32 zero bytes for the first line). Editing,
+deleting or reordering a line breaks the chain. Truncating the tail is
+caught separately: the encrypted state file records the last
+`seq`/`mac`, and verification compares the log head against it. State
+files from before this log existed load as "no log yet"; their first
+post-upgrade event is seq 1 (earlier history is not reconstructed).
+Conversely, `init` refuses if a non-empty log already sits next to a
+fresh state path (the stale log of a deleted state file).
+
+If appending fails after the state change persisted (e.g. a full disk),
+the operation still succeeds and the failure is logged by the service;
+the next successful append first writes a `gap` event for each missing
+sequence slot, carrying the epoch/floor the state had reached, so the
+chain stays contiguous and the loss stays visible. On
+`change-master-key` the whole log is re-MACed under the new master key
+(same content, plus any owed `gap` lines and the `change-master-key`
+event) and rewritten atomically before the new state file replaces the
+old; a failure restores both files. The `.bak` backup is the state file
+only, not a copy of the log.
+
+Read it with `rotapass log --state …`, which prints seq/time/event/
+epoch/floor/via per line, or add `--verify` to check the chain and head
+against the state file (exit 2 with a one-line reason on failure).
+`rotapass status` also prints one `log:` line (`log: N events, chain
+OK`, or the failure). Both are read-only and can run while the service
+is up. Over HTTP, `GET /v1/events?after=<seq>&limit=<n>` (admin token)
+returns the same events plus a `verified` flag — see `docs/api.md`.
 
 ## Backups — read this before deploying
 

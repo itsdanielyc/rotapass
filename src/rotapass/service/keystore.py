@@ -2,9 +2,12 @@
 
 The state file is ``nonce (12 B) || AES-256-GCM ciphertext`` where the
 plaintext is JSON ``{format: 1, epoch, s: base64, tokens: [base64...],
-min_creation_epoch: int}`` (the last field defaults to 0 when absent, so
-older format-1 files still load) encrypted under the master key with
-associated data ``b"rpv-keyholder-state-v1"``.  Only the current epoch
+min_creation_epoch: int, log_seq: int, log_mac: hex}`` (the last three
+default when absent — floor 0, log head "no log yet" — so older format-1
+files still load) encrypted under the master key with
+associated data ``b"rpv-keyholder-state-v1"``.  ``log_seq``/``log_mac``
+record the predicted head of the append-only key-change log (see
+``audit.py``) so truncating that log is detectable.  Only the current epoch
 secret is stored; older secrets are re-derived backwards from it and
 the public tokens (see the ModuleRCV module docstring for that backward
 leak).  ``min_creation_epoch`` is the retirement floor: records created
@@ -26,6 +29,7 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import logging
 import os
 import shlex
 import shutil
@@ -38,11 +42,13 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from ..crypto.mrcv import ModuleRCV, MRCVKey, _derive_previous_secret, _token_links
+from . import audit
 
 __all__ = [
     "KeystoreError",
@@ -56,6 +62,8 @@ __all__ = [
     "load_new_master_key_from_env",
     "generate_master_key",
 ]
+
+logger = logging.getLogger("rotapass.service.keystore")
 
 _AD = b"rpv-keyholder-state-v1"
 _NONCE_LEN = 12
@@ -409,11 +417,27 @@ class Keystore:
         s: bytes,
         tokens: tuple[bytes, ...],
         min_creation_epoch: int = 0,
+        log_seq: int = 0,
+        log_mac: str = audit.ZERO_MAC_HEX,
     ) -> None:
         if len(master_key) != _MASTER_KEY_LEN:
             raise KeystoreError(f"master key must be {_MASTER_KEY_LEN} bytes")
         if type(min_creation_epoch) is not int or not 0 <= min_creation_epoch <= epoch:
             raise KeystoreError("state file min_creation_epoch is invalid")
+        if type(log_seq) is not int or log_seq < 0:
+            raise KeystoreError("state file log_seq is invalid")
+        try:
+            log_mac_bytes = bytes.fromhex(log_mac) if isinstance(log_mac, str) else b""
+        except ValueError:
+            log_mac_bytes = b""
+        if (
+            len(log_mac_bytes) != 32
+            or log_mac != log_mac.lower()
+            or (log_seq == 0 and log_mac_bytes != b"\x00" * 32)
+        ):
+            raise KeystoreError("state file log_mac is invalid")
+        self._log_seq = log_seq
+        self._log_mac = log_mac
         try:
             scheme = ModuleRCV.resume(epoch, bytes(s), tuple(tokens))
         except ValueError as exc:
@@ -456,15 +480,47 @@ class Keystore:
     # -- construction ------------------------------------------------------
 
     @classmethod
-    def create(cls, path: Path, master_key: bytes) -> Keystore:
-        """Create a fresh epoch-0 state file; refuse to overwrite."""
+    def create(cls, path: Path, master_key: bytes, via: str = "cli") -> Keystore:
+        """Create a fresh epoch-0 state file; refuse to overwrite.
+
+        The ``init`` key-change event is appended only after the state
+        file (which records the new log head) has persisted; a stale
+        non-empty log next to a fresh state path is refused rather than
+        silently continued.
+        """
+        if via not in ("http", "cli"):
+            raise KeystoreError("via must be 'http' or 'cli'")
         path = Path(path)
         if path.exists():
             raise KeystoreError(f"state file already exists: {path}")
+        log_path = audit.log_path_for(path)
+        try:
+            stale_log = log_path.is_file() and log_path.stat().st_size > 0
+        except OSError as exc:
+            raise KeystoreError(f"cannot inspect key-change log {log_path}: {exc.strerror or exc}") from exc
+        if stale_log:
+            raise KeystoreError(f"key-change log already exists: {log_path}")
         scheme = ModuleRCV()
         key = scheme.keygen()
         ks = cls(path, master_key, key.epoch, key.s, tuple(key.issued_tokens))
-        ks._persist(key.epoch, key.s, tuple(key.issued_tokens), 0)
+        lines = audit.plan_append(
+            log_path,
+            master_key,
+            expected_seq=0,
+            expected_mac=audit.ZERO_MAC_HEX,
+            event="init",
+            epoch=key.epoch,
+            min_creation_epoch=0,
+            via=via,
+            gap_epoch=key.epoch,
+            gap_min_creation_epoch=0,
+        )
+        ks._persist(
+            key.epoch, key.s, tuple(key.issued_tokens), 0, int(lines[-1]["seq"]), str(lines[-1]["mac"])
+        )
+        ks._log_seq = int(lines[-1]["seq"])
+        ks._log_mac = str(lines[-1]["mac"])
+        ks._append_planned(lines)
         return ks
 
     @classmethod
@@ -474,11 +530,11 @@ class Keystore:
             data = path.read_bytes()
         except OSError as exc:
             raise KeystoreError(f"cannot read state file {path}: {exc.strerror or exc}") from exc
-        epoch, s, tokens, min_creation_epoch = cls._decrypt(data, master_key)
-        return cls(path, master_key, epoch, s, tokens, min_creation_epoch)
+        epoch, s, tokens, min_creation_epoch, log_seq, log_mac = cls._decrypt(data, master_key)
+        return cls(path, master_key, epoch, s, tokens, min_creation_epoch, log_seq, log_mac)
 
     @staticmethod
-    def _decrypt(data: bytes, master_key: bytes) -> tuple[int, bytes, tuple[bytes, ...], int]:
+    def _decrypt(data: bytes, master_key: bytes) -> tuple[int, bytes, tuple[bytes, ...], int, int, str]:
         if len(master_key) != _MASTER_KEY_LEN:
             raise KeystoreError(f"master key must be {_MASTER_KEY_LEN} bytes")
         if len(data) <= _NONCE_LEN + 16:
@@ -514,7 +570,26 @@ class Keystore:
         min_creation_epoch = obj.get("min_creation_epoch", 0)
         if type(min_creation_epoch) is not int or not 0 <= min_creation_epoch <= epoch:
             raise KeystoreError("state file min_creation_epoch is invalid")
-        return epoch, s, tokens, min_creation_epoch
+        # Log head: older format-1 files have neither field and load as
+        # "no log yet" (seq 0 chaining from the zero mac).
+        if ("log_seq" in obj) != ("log_mac" in obj):
+            raise KeystoreError("state file log head is invalid")
+        log_seq = obj.get("log_seq", 0)
+        log_mac = obj.get("log_mac", audit.ZERO_MAC_HEX)
+        if type(log_seq) is not int or log_seq < 0:
+            raise KeystoreError("state file log_seq is invalid")
+        try:
+            log_mac_bytes = bytes.fromhex(log_mac) if isinstance(log_mac, str) else b""
+        except ValueError:
+            log_mac_bytes = b""
+        if (
+            len(log_mac_bytes) != 32
+            or not isinstance(log_mac, str)
+            or log_mac != log_mac.lower()
+            or (log_seq == 0 and log_mac_bytes != b"\x00" * 32)
+        ):
+            raise KeystoreError("state file log_mac is invalid")
+        return epoch, s, tokens, min_creation_epoch, log_seq, log_mac
 
     # -- persistence -------------------------------------------------------
 
@@ -524,6 +599,8 @@ class Keystore:
         s: bytes,
         tokens: tuple[bytes, ...],
         min_creation_epoch: int = 0,
+        log_seq: int = 0,
+        log_mac: str = audit.ZERO_MAC_HEX,
     ) -> None:
         obj = {
             "format": _FORMAT,
@@ -531,6 +608,8 @@ class Keystore:
             "s": _b64(bytes(s)),
             "tokens": [_b64(t) for t in tokens],
             "min_creation_epoch": min_creation_epoch,
+            "log_seq": log_seq,
+            "log_mac": log_mac,
         }
         plaintext = json.dumps(obj, separators=(",", ":")).encode("utf-8")
         nonce = os.urandom(_NONCE_LEN)
@@ -557,6 +636,49 @@ class Keystore:
     def min_creation_epoch(self) -> int:
         return self._snapshot.min_creation_epoch
 
+    @property
+    def log_seq(self) -> int:
+        """Last key-change log sequence recorded in the state file."""
+        return self._log_seq
+
+    @property
+    def log_mac(self) -> str:
+        """Last key-change log mac (hex) recorded in the state file."""
+        return self._log_mac
+
+    @property
+    def log_path(self) -> Path:
+        return audit.log_path_for(self._path)
+
+    def verify_key_change_log(self) -> tuple[list[dict[str, Any]], str | None]:
+        """``(events, reason)`` for the whole log; ``reason`` is None iff
+        the mac chain verifies and its head matches this state."""
+        with self._lock:
+            return audit.load_and_verify(self.log_path, self._master, self._log_seq, self._log_mac)
+
+    def events_after(self, after: int, limit: int) -> tuple[list[dict[str, Any]], bool]:
+        """Events with ``seq > after`` (at most ``limit``) and whether the
+        whole log verifies against this state (chain + head)."""
+        with self._lock:
+            events, reason = audit.load_and_verify(self.log_path, self._master, self._log_seq, self._log_mac)
+            return [e for e in events if int(e["seq"]) > after][:limit], reason is None
+
+    def _append_planned(self, lines: list[dict[str, Any]]) -> None:
+        """Append planned lines after their state change persisted.
+
+        A failure here never fails the (already persisted) operation:
+        it is logged, and the next successful append first writes a
+        ``gap`` event for the missing sequence slot(s) (see
+        :func:`audit.plan_append`)."""
+        try:
+            audit.append_events(self.log_path, lines)
+        except Exception:
+            logger.exception(
+                "failed to append to key-change log %s; the state change stands "
+                "and a gap event will be written on the next append",
+                self.log_path,
+            )
+
     def public_snapshot(self) -> tuple[int, tuple[bytes, ...]]:
         """(epoch, public tokens) only -- no secret is exposed here."""
         snap = self._snapshot
@@ -564,22 +686,41 @@ class Keystore:
 
     # -- rotation ----------------------------------------------------------
 
-    def rotate(self) -> MRCVKey:
+    def rotate(self, via: str = "cli") -> MRCVKey:
         """Advance one epoch, persist atomically, then swap the snapshot.
 
         Holds the lock for the whole operation so concurrent rotations
         cannot interleave; registrations/verifications keep using their
-        own immutable snapshot and are unaffected.
+        own immutable snapshot and are unaffected.  The key-change log
+        line is appended under the same lock, only after the new state
+        (carrying the predicted log head) has persisted; a log failure
+        does not fail the rotation (see :meth:`_append_planned`).
         """
+        if via not in ("http", "cli"):
+            raise KeystoreError("via must be 'http' or 'cli'")
         with self._lock:
             old = self._snapshot
             new_key = self._scheme.keygen()
             try:
+                lines = audit.plan_append(
+                    self.log_path,
+                    self._master,
+                    expected_seq=self._log_seq,
+                    expected_mac=self._log_mac,
+                    event="rotate",
+                    epoch=new_key.epoch,
+                    min_creation_epoch=old.min_creation_epoch,
+                    via=via,
+                    gap_epoch=old.key.epoch,
+                    gap_min_creation_epoch=old.min_creation_epoch,
+                )
                 self._persist(
                     new_key.epoch,
                     new_key.s,
                     tuple(new_key.issued_tokens),
                     old.min_creation_epoch,
+                    int(lines[-1]["seq"]),
+                    str(lines[-1]["mac"]),
                 )
             except BaseException:
                 # The scheme advanced in memory but nothing was persisted;
@@ -588,16 +729,23 @@ class Keystore:
                 self._scheme = ModuleRCV.resume(old.key.epoch, old.key.s, old.key.issued_tokens)
                 raise
             self._snapshot = KeystoreSnapshot(key=new_key, min_creation_epoch=old.min_creation_epoch)
+            self._log_seq = int(lines[-1]["seq"])
+            self._log_mac = str(lines[-1]["mac"])
+            self._append_planned(lines)
             return new_key
 
-    def retire(self, before_epoch: int) -> KeystoreSnapshot:
+    def retire(self, before_epoch: int, via: str = "cli") -> KeystoreSnapshot:
         """Raise the retirement floor to ``before_epoch`` and persist it.
 
         ``before_epoch`` must be an int no greater than the current epoch
         and never less than the current floor (the floor can never
         decrease).  Raises :class:`KeystoreError` otherwise; on a persist
-        failure the live snapshot is unchanged.
+        failure the live snapshot is unchanged.  A retire that does not
+        move the floor is a no-op and writes no log line; an effective
+        one is logged (under the same lock) only after it persists.
         """
+        if via not in ("http", "cli"):
+            raise KeystoreError("via must be 'http' or 'cli'")
         with self._lock:
             old = self._snapshot
             if type(before_epoch) is not int:
@@ -608,13 +756,30 @@ class Keystore:
                 raise KeystoreError("min_creation_epoch can never decrease")
             if before_epoch == old.min_creation_epoch:
                 return old
+            lines = audit.plan_append(
+                self.log_path,
+                self._master,
+                expected_seq=self._log_seq,
+                expected_mac=self._log_mac,
+                event="retire",
+                epoch=old.key.epoch,
+                min_creation_epoch=before_epoch,
+                via=via,
+                gap_epoch=old.key.epoch,
+                gap_min_creation_epoch=old.min_creation_epoch,
+            )
             self._persist(
                 old.key.epoch,
                 old.key.s,
                 old.key.issued_tokens,
                 before_epoch,
+                int(lines[-1]["seq"]),
+                str(lines[-1]["mac"]),
             )
             self._snapshot = KeystoreSnapshot(key=old.key, min_creation_epoch=before_epoch)
+            self._log_seq = int(lines[-1]["seq"])
+            self._log_mac = str(lines[-1]["mac"])
+            self._append_planned(lines)
             return self._snapshot
 
 
@@ -645,6 +810,18 @@ def change_master_key(path: Path, old_master_key: bytes, new_master_key: bytes) 
     exception is re-raised unchanged.  If the restore itself fails, the
     KeystoreError says which key the state file opens with now (found by
     trying both) and names the backup under the OLD key.
+
+    The key-change log is re-keyed as part of the same operation, before
+    the state file is replaced: every existing line is re-MACed under a
+    log key derived from the NEW master key (same seq/time/event/epoch/
+    floor/via content), any ``gap`` lines owed for earlier failed appends
+    and the ``change-master-key`` event itself are added, and the log is
+    rewritten atomically.  The new state file then records the new log
+    head.  If anything afterwards fails and the old state is restored,
+    the original log bytes are restored too.  (A reader racing this
+    operation under the state lock could momentarily see the re-MACed
+    log before the state file catches up; the lock is held throughout,
+    and a failure restores both files.)
     """
     path = Path(path)
     if len(new_master_key) != _MASTER_KEY_LEN:
@@ -657,6 +834,13 @@ def change_master_key(path: Path, old_master_key: bytes, new_master_key: bytes) 
         old_bytes = path.read_bytes()
     except OSError as exc:
         raise KeystoreError(f"cannot read state file {path}: {exc.strerror or exc}") from exc
+    log_path = audit.log_path_for(path)
+    try:
+        old_log_bytes: bytes | None = log_path.read_bytes()
+    except FileNotFoundError:
+        old_log_bytes = None
+    except OSError as exc:
+        raise KeystoreError(f"cannot read key-change log {log_path}: {exc.strerror or exc}") from exc
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     backup = Path(f"{path}.bak-{timestamp}")
     suffix = 1
@@ -664,7 +848,42 @@ def change_master_key(path: Path, old_master_key: bytes, new_master_key: bytes) 
         backup = Path(f"{path}.bak-{timestamp}-{suffix}")
         suffix += 1
     atomic_write(backup, old_bytes)
+    log_rewritten = False
     try:
+        try:
+            existing = audit.read_events(log_path)
+        except audit.AuditError as exc:
+            raise KeystoreError(f"cannot read key-change log: {exc}") from exc
+        contents: list[dict[str, Any]] = [
+            {name: value for name, value in event.items() if name != "mac"} for event in existing
+        ]
+        for offset in range(max(0, ks.log_seq - len(existing))):
+            contents.append(
+                {
+                    "seq": len(existing) + offset + 1,
+                    "time": audit.now_iso(),
+                    "event": "gap",
+                    "epoch": snap.key.epoch,
+                    "min_creation_epoch": snap.min_creation_epoch,
+                    "via": "cli",
+                }
+            )
+        contents.append(
+            {
+                "seq": len(contents) + 1,
+                "time": audit.now_iso(),
+                "event": "change-master-key",
+                "epoch": snap.key.epoch,
+                "min_creation_epoch": snap.min_creation_epoch,
+                "via": "cli",
+            }
+        )
+        new_events = audit.remac_events(contents, bytes(new_master_key))
+        atomic_write(
+            log_path,
+            "".join(audit.serialize_event(event) + "\n" for event in new_events).encode("utf-8"),
+        )
+        log_rewritten = True
         new_ks = Keystore(
             path,
             bytes(new_master_key),
@@ -672,12 +891,16 @@ def change_master_key(path: Path, old_master_key: bytes, new_master_key: bytes) 
             snap.key.s,
             tuple(snap.key.issued_tokens),
             snap.min_creation_epoch,
+            int(new_events[-1]["seq"]),
+            str(new_events[-1]["mac"]),
         )
         new_ks._persist(
             snap.key.epoch,
             snap.key.s,
             tuple(snap.key.issued_tokens),
             snap.min_creation_epoch,
+            int(new_events[-1]["seq"]),
+            str(new_events[-1]["mac"]),
         )
         verified = Keystore.load(path, new_master_key)
         if verified.snapshot() != snap:
@@ -690,10 +913,22 @@ def change_master_key(path: Path, old_master_key: bytes, new_master_key: bytes) 
             raise KeystoreError(
                 f"cannot change master key: {exc!r}; {where}; backup under the OLD key at {backup}"
             ) from restore_exc
+        if log_rewritten:
+            # The old state is back in place; put the original log back too.
+            try:
+                if old_log_bytes is None:
+                    log_path.unlink(missing_ok=True)
+                else:
+                    atomic_write(log_path, old_log_bytes)
+            except BaseException as log_restore_exc:
+                raise KeystoreError(
+                    f"cannot change master key: {exc!r}; previous state restored but the "
+                    f"key-change log could not be restored; backup under the OLD key at {backup}"
+                ) from log_restore_exc
         if isinstance(exc, KeyboardInterrupt):
             exc.backup_path = backup  # type: ignore[attr-defined]
             raise
-        if isinstance(exc, (KeystoreError, OSError)):
+        if isinstance(exc, (KeystoreError, OSError, audit.AuditError)):
             raise KeystoreError(
                 f"cannot change master key: {exc}; previous state restored; "
                 f"backup under the OLD key at {backup}"

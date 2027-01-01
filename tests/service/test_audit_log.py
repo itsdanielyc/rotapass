@@ -1,0 +1,304 @@
+"""Tests for the tamper-evident key-change log (rotapass.service.audit)."""
+
+from __future__ import annotations
+
+import base64
+import json
+import logging
+import os
+from datetime import datetime, timezone
+
+import pytest
+
+from rotapass.service import audit
+from rotapass.service.cli import main as cli_main
+from rotapass.service.keystore import Keystore, change_master_key, generate_master_key
+
+from ..conftest import ADMIN_HEADERS, ADMIN_TOKEN, API_HEADERS, API_TOKEN, register
+
+_MASTER_ENV_VARS = (
+    "ROTAPASS_MASTER_KEY",
+    "ROTAPASS_MASTER_KEY_FILE",
+    "ROTAPASS_MASTER_KEY_COMMAND",
+    "ROTAPASS_NEW_MASTER_KEY",
+    "ROTAPASS_NEW_MASTER_KEY_FILE",
+    "ROTAPASS_NEW_MASTER_KEY_COMMAND",
+)
+
+
+def _lines(state):
+    return audit.read_events(audit.log_path_for(state))
+
+
+def _verified(state, master):
+    ks = Keystore.load(state, master)
+    return audit.load_and_verify(audit.log_path_for(state), master, ks.log_seq, ks.log_mac)
+
+
+def _tamper_field(state, index, field, value):
+    path = audit.log_path_for(state)
+    events = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
+    events[index][field] = value
+    path.write_text("".join(json.dumps(e, separators=(",", ":")) + "\n" for e in events), encoding="utf-8")
+
+
+def _set_master_env(monkeypatch, master):
+    for name in _MASTER_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("ROTAPASS_MASTER_KEY", base64.b64encode(master).decode())
+
+
+def test_init_appends_one_init_event(tmp_path):
+    master = generate_master_key()
+    state = tmp_path / "state.bin"
+    ks = Keystore.create(state, master)
+    events = _lines(state)
+    assert len(events) == 1
+    event = events[0]
+    assert event["seq"] == 1
+    assert event["event"] == "init"
+    assert event["epoch"] == 0
+    assert event["min_creation_epoch"] == 0
+    assert event["via"] == "cli"
+    assert len(event["mac"]) == 64
+    parsed = datetime.fromisoformat(event["time"].replace("Z", "+00:00"))
+    assert parsed.tzinfo == timezone.utc
+    events2, reason = _verified(state, master)
+    assert reason is None and events2 == events
+    assert ks.log_seq == 1 and ks.log_mac == event["mac"]
+
+
+def test_http_rotate_and_retire_append_events(svc):
+    assert svc.client.post("/v1/rotate", json={}, headers=ADMIN_HEADERS).status_code == 200
+    assert svc.client.post("/v1/retire", json={"before_epoch": 1}, headers=ADMIN_HEADERS).status_code == 200
+    events = _lines(svc.state)
+    assert [(e["seq"], e["event"], e["epoch"], e["min_creation_epoch"], e["via"]) for e in events] == [
+        (1, "init", 0, 0, "cli"),
+        (2, "rotate", 1, 0, "http"),
+        (3, "retire", 1, 1, "http"),
+    ]
+    # A no-op retire changes nothing and adds no line.
+    assert svc.client.post("/v1/retire", json={"before_epoch": 1}, headers=ADMIN_HEADERS).status_code == 200
+    assert len(_lines(svc.state)) == 3
+    _events, reason = _verified(svc.state, svc.master)
+    assert reason is None
+
+
+def test_cli_rotate_and_retire_append_events(tmp_path, monkeypatch, capsys):
+    master = generate_master_key()
+    _set_master_env(monkeypatch, master)
+    state = tmp_path / "state.bin"
+    assert cli_main(["init", "--state", str(state)]) == 0
+    assert cli_main(["rotate", "--state", str(state)]) == 0
+    assert cli_main(["retire", "--state", str(state), "--before-epoch", "1"]) == 0
+    capsys.readouterr()
+    events = _lines(state)
+    assert [(e["event"], e["via"]) for e in events] == [("init", "cli"), ("rotate", "cli"), ("retire", "cli")]
+    _events, reason = _verified(state, master)
+    assert reason is None
+
+
+def test_cli_log_and_status(tmp_path, monkeypatch, capsys):
+    master = generate_master_key()
+    _set_master_env(monkeypatch, master)
+    state = tmp_path / "state.bin"
+    assert cli_main(["init", "--state", str(state)]) == 0
+    assert cli_main(["rotate", "--state", str(state)]) == 0
+    capsys.readouterr()
+    assert cli_main(["log", "--state", str(state)]) == 0
+    out = capsys.readouterr().out
+    assert "init" in out and "rotate" in out and "cli" in out
+    assert cli_main(["log", "--state", str(state), "--verify"]) == 0
+    capsys.readouterr()
+    assert cli_main(["status", "--state", str(state)]) == 0
+    assert "log: 2 events, chain OK" in capsys.readouterr().out
+
+
+def test_edited_field_is_detected(tmp_path, monkeypatch, capsys):
+    master = generate_master_key()
+    _set_master_env(monkeypatch, master)
+    state = tmp_path / "state.bin"
+    Keystore.create(state, master).rotate()
+    _tamper_field(state, 1, "epoch", 99)
+    _events, reason = _verified(state, master)
+    assert reason is not None and "line 2" in reason
+    assert cli_main(["log", "--state", str(state), "--verify"]) == 2
+    captured = capsys.readouterr()
+    lines = [line for line in captured.err.strip().splitlines() if line]
+    assert len(lines) == 1 and "line 2" in lines[0]
+    assert cli_main(["status", "--state", str(state)]) == 0
+    assert "chain FAILED" in capsys.readouterr().out
+
+
+def test_deleted_and_reordered_lines_are_detected(tmp_path):
+    master = generate_master_key()
+    state = tmp_path / "state.bin"
+    ks = Keystore.create(state, master)
+    ks.rotate()
+    ks.rotate()
+    path = audit.log_path_for(state)
+    original = path.read_text(encoding="utf-8").splitlines()
+    # Deleting the middle line breaks the sequence.
+    path.write_text("\n".join([original[0], original[2]]) + "\n", encoding="utf-8")
+    _events, reason = _verified(state, master)
+    assert reason is not None
+    # Reordering also breaks it.
+    path.write_text("\n".join([original[0], original[2], original[1]]) + "\n", encoding="utf-8")
+    _events, reason = _verified(state, master)
+    assert reason is not None
+
+
+def test_truncated_tail_is_detected_via_state(tmp_path):
+    master = generate_master_key()
+    state = tmp_path / "state.bin"
+    ks = Keystore.create(state, master)
+    ks.rotate()
+    path = audit.log_path_for(state)
+    lines = path.read_text(encoding="utf-8").splitlines()
+    path.write_text(lines[0] + "\n", encoding="utf-8")  # drop the rotate line
+    _events, reason = _verified(state, master)
+    assert reason is not None and "truncat" in reason.lower()
+
+
+def test_change_master_key_rekeys_the_log(tmp_path):
+    old, new = generate_master_key(), generate_master_key()
+    state = tmp_path / "state.bin"
+    ks = Keystore.create(state, old)
+    ks.rotate()
+    before = _lines(state)
+    change_master_key(state, old, new)
+    after = _lines(state)
+    assert len(after) == 3
+    strip = lambda e: {k: e[k] for k in e if k != "mac"}  # noqa: E731
+    assert [strip(e) for e in after[:2]] == [strip(e) for e in before]
+    assert [e["mac"] for e in after[:2]] != [e["mac"] for e in before]
+    assert after[2]["event"] == "change-master-key"
+    assert (after[2]["seq"], after[2]["epoch"], after[2]["min_creation_epoch"], after[2]["via"]) == (
+        3,
+        1,
+        0,
+        "cli",
+    )
+    events, reason = _verified(state, new)
+    assert reason is None and len(events) == 3
+    # The old key no longer verifies the (re-MACed) chain.
+    _events, reason_old = audit.load_and_verify(
+        audit.log_path_for(state), old, after[-1]["seq"], after[-1]["mac"]
+    )
+    assert reason_old is not None
+
+
+def test_log_write_failure_after_persist_succeeds_then_gap(tmp_path, monkeypatch, caplog):
+    master = generate_master_key()
+    state = tmp_path / "state.bin"
+    ks = Keystore.create(state, master)
+    real_append = audit.append_events
+
+    def boom(*a, **kw):
+        raise OSError("injected log failure")
+
+    monkeypatch.setattr(audit, "append_events", boom)
+    with caplog.at_level(logging.ERROR, logger="rotapass.service.keystore"):
+        new_key = ks.rotate()
+    assert new_key.epoch == 1  # the rotation itself succeeded
+    assert len(_lines(state)) == 1  # no line for it yet
+    assert any("key-change log" in r.message for r in caplog.records if r.levelno >= logging.ERROR)
+    monkeypatch.undo()
+    assert real_append is audit.append_events
+    ks.rotate()
+    events = _lines(state)
+    assert [e["event"] for e in events] == ["init", "gap", "rotate"]
+    assert [e["seq"] for e in events] == [1, 2, 3]
+    _events, reason = _verified(state, master)
+    assert reason is None
+
+
+def test_persist_failure_writes_no_log_line(tmp_path, monkeypatch):
+    master = generate_master_key()
+    state = tmp_path / "state.bin"
+    ks = Keystore.create(state, master)
+
+    def fail(*a):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(ks, "_persist", fail)
+    with pytest.raises(OSError):
+        ks.rotate()
+    monkeypatch.undo()
+    assert ks.epoch == 0
+    assert len(_lines(state)) == 1
+    ks.rotate()
+    assert [e["event"] for e in _lines(state)] == ["init", "rotate"]
+
+
+def test_events_endpoint_auth_paging_and_bounds(svc):
+    svc.client.post("/v1/rotate", json={}, headers=ADMIN_HEADERS)
+    svc.client.post("/v1/retire", json={"before_epoch": 1}, headers=ADMIN_HEADERS)
+    assert svc.client.get("/v1/events").status_code == 401
+    assert svc.client.get("/v1/events", headers=API_HEADERS).status_code == 403
+    r = svc.client.get("/v1/events", headers=ADMIN_HEADERS)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["verified"] is True
+    assert [e["seq"] for e in body["events"]] == [1, 2, 3]
+    page = svc.client.get("/v1/events?after=1&limit=1", headers=ADMIN_HEADERS).json()
+    assert [e["seq"] for e in page["events"]] == [2] and page["verified"] is True
+    page = svc.client.get("/v1/events?after=3", headers=ADMIN_HEADERS).json()
+    assert page["events"] == [] and page["verified"] is True
+    for query in ("limit=0", "limit=1001", "limit=abc", "after=-1", "after=abc", "after=1.5"):
+        assert svc.client.get(f"/v1/events?{query}", headers=ADMIN_HEADERS).status_code == 400, query
+    assert svc.client.get("/v1/events?limit=1000", headers=ADMIN_HEADERS).status_code == 200
+    # Tampering flips `verified` to false (the endpoint still answers).
+    _tamper_field(svc.state, 1, "epoch", 99)
+    body = svc.client.get("/v1/events", headers=ADMIN_HEADERS).json()
+    assert body["verified"] is False
+
+
+def test_no_secrets_in_log(svc):
+    record = register(svc.client, "alice", "correct horse battery staple")
+    svc.client.post("/v1/rotate", json={}, headers=ADMIN_HEADERS)
+    ks = Keystore.load(svc.state, svc.master)
+    raw = audit.log_path_for(svc.state).read_bytes()
+    secrets = [
+        svc.master,
+        ks.current_key.s,
+        ks.snapshot().tokens[-1],
+        API_TOKEN.encode(),
+        ADMIN_TOKEN.encode(),
+        b"correct horse battery staple",
+        record.encode(),
+    ]
+    for secret in secrets:
+        assert secret not in raw
+        assert base64.b64encode(secret) not in raw
+        assert base64.urlsafe_b64encode(secret) not in raw
+    assert b"alice" not in raw
+
+
+def test_old_state_without_log_fields_loads_as_no_log_yet(tmp_path):
+    master = generate_master_key()
+    state = tmp_path / "state.bin"
+    ks = Keystore.create(state, master)
+    ks.rotate()
+    key = ks.current_key
+    obj = {
+        "format": 1,
+        "epoch": key.epoch,
+        "s": base64.b64encode(key.s).decode(),
+        "tokens": [base64.b64encode(t).decode() for t in key.issued_tokens],
+    }
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    nonce = os.urandom(12)
+    ct = AESGCM(master).encrypt(nonce, json.dumps(obj).encode(), b"rpv-keyholder-state-v1")
+    state.write_bytes(nonce + ct)
+    audit.log_path_for(state).unlink()
+    loaded = Keystore.load(state, master)
+    assert loaded.epoch == 1 and loaded.log_seq == 0
+    events, reason = audit.load_and_verify(audit.log_path_for(state), master, 0, loaded.log_mac)
+    assert events == [] and reason is None
+    loaded.rotate()
+    events = _lines(state)
+    assert [(e["seq"], e["event"]) for e in events] == [(1, "rotate")]
+    _events, reason = _verified(state, master)
+    assert reason is None

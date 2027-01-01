@@ -6,7 +6,7 @@ verify.  Passwords, records and keys are never logged.
 
 Authentication is a single bearer token per role: ``ROTAPASS_API_TOKEN`` for
 register/verify/apply/rekey/tokens and ``ROTAPASS_ADMIN_TOKEN`` for
-rotate/retire.  The
+rotate/retire/events.  The
 tokens are distinct shared secrets held by the calling application; the
 service is meant to run on a loopback/private network, behind TLS if it
 is reachable over a network at all.
@@ -577,7 +577,7 @@ def create_app(
         require_admin(request)
         await _read_json_object(request, _BODY_LIMIT, allow_empty=True)
         try:
-            new_key = await asyncio.to_thread(keystore.rotate)
+            new_key = await asyncio.to_thread(keystore.rotate, "http")
         except Exception:
             logger.exception("key rotation failed")
             raise ApiError(500, "rotation failed") from None
@@ -633,7 +633,7 @@ def create_app(
         if before_epoch < snap.min_creation_epoch:
             raise ApiError(400, "min_creation_epoch can never decrease")
         try:
-            new_snap = await asyncio.to_thread(keystore.retire, before_epoch)
+            new_snap = await asyncio.to_thread(keystore.retire, before_epoch, "http")
         except KeystoreError as exc:
             raise ApiError(400, str(exc)) from None
         except Exception:
@@ -646,6 +646,21 @@ def create_app(
             }
         )
 
+    @_endpoint
+    async def events(request: Request) -> JSONResponse:
+        require_admin(request)
+        try:
+            after = int(request.query_params.get("after", "0"))
+            limit = int(request.query_params.get("limit", "100"))
+        except ValueError:
+            raise ApiError(400, "after and limit must be integers") from None
+        if after < 0:
+            raise ApiError(400, "after must be non-negative")
+        if not 1 <= limit <= 1000:
+            raise ApiError(400, "limit must be between 1 and 1000")
+        selected, verified = await asyncio.to_thread(keystore.events_after, after, limit)
+        return JSONResponse({"events": selected, "verified": verified})
+
     app = Starlette(
         routes=[
             Route("/v1/health", health, methods=["GET"]),
@@ -656,6 +671,7 @@ def create_app(
             Route("/v1/rekey", rekey, methods=["POST"]),
             Route("/v1/tokens", tokens, methods=["GET"]),
             Route("/v1/retire", retire, methods=["POST"]),
+            Route("/v1/events", events, methods=["GET"]),
         ],
         exception_handlers={
             404: _json_http_error,

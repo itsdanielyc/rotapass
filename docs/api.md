@@ -10,8 +10,8 @@ Every endpoint except `GET /v1/health` requires
 `Authorization: Bearer <token>`:
 
 - `ROTAPASS_API_TOKEN` — register, verify, apply, rekey, tokens.
-- `ROTAPASS_ADMIN_TOKEN` — rotate and retire only. The API token gets `403`
-  here; missing/wrong tokens get `401`.
+- `ROTAPASS_ADMIN_TOKEN` — rotate, retire and events only. The API token
+  gets `403` here; missing/wrong tokens get `401`.
 
 Compare failure is uniform: `401 {"error": "unauthorized"}`.
 
@@ -22,7 +22,7 @@ Compare failure is uniform: `401 {"error": "unauthorized"}`.
 | `200` | Success (note: a *failed login* is `200 {"ok": false}`, never `401`) |
 | `400` | Malformed JSON, wrong types, or field out of range |
 | `401` | Missing or wrong bearer token |
-| `403` | API token presented to `/v1/rotate` or `/v1/retire` |
+| `403` | API token presented to `/v1/rotate`, `/v1/retire` or `/v1/events` |
 | `413` | Body too large (1 MiB; 8 MiB for `/v1/apply` and `/v1/rekey`) |
 | `429` | Too many failed logins for this user, or too many attempts from this `client`; retry after `Retry-After` seconds. Treat it like `503`: the login is neither accepted nor refused; show the user a wait message. |
 | `503` | Too many concurrent Argon2 computations, or a key rotation/retire landed mid-request; retry after `Retry-After` (1 s). Treat it like a timeout: the login is neither accepted nor refused. |
@@ -182,6 +182,24 @@ and must never decrease the floor; violations are `400`. The API token
 gets `403`. Retiring before every stored record has been rekeyed locks
 those users out, so treat this as a separate, deliberate step. The
 offline equivalent is `rotapass retire --state … --before-epoch N`.
+
+### `GET /v1/events` (admin token)
+
+Query: `after=<seq>` (default `0`) and `limit=<n>` (default `100`, max
+`1000`; out-of-range or non-integer values are `400`). Responds
+`200 {"events": […], "verified": <bool>}` with the key-change log events
+whose `seq` is greater than `after`, oldest first, at most `limit` of
+them — poll with `after` set to the last `seq` seen. Each event is
+`{"seq", "time", "event", "epoch", "min_creation_epoch", "via", "mac"}`:
+`event` is `init`/`rotate`/`retire`/`change-master-key`/`gap` (a `gap`
+fills a sequence slot whose original log write failed after its state
+change had persisted), and `via` is `http` or `cli`. `verified` is true
+only if the whole log's HMAC chain verifies under the master key and its
+last `seq`/`mac` match the state file, so a tampered or truncated log
+reports `false` rather than failing the request. Events contain no
+secrets, tokens or user data. The offline equivalent is
+`rotapass log --state … --verify`. See `docs/keyholder.md`
+("Key-change log") for the exact `mac` construction.
 
 ### `GET /v1/tokens`
 
