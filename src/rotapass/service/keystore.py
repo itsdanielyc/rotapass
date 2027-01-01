@@ -37,7 +37,7 @@ from pathlib import Path
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from ..crypto.mrcv import ModuleRCV, MRCVKey
+from ..crypto.mrcv import ModuleRCV, MRCVKey, _derive_previous_secret, _token_links
 
 __all__ = [
     "KeystoreError",
@@ -186,6 +186,8 @@ def load_master_key_from_env(env: Mapping[str, str] | None = None) -> bytes:
     if path:
         try:
             text = Path(path).read_text(encoding="utf-8")
+        except UnicodeDecodeError as exc:
+            raise KeystoreError(f"master key file {path!r} is not valid UTF-8") from exc
         except OSError as exc:
             raise KeystoreError(f"cannot read master key file {path!r}: {exc.strerror or exc}") from exc
         return decode_master_key(text)
@@ -272,12 +274,40 @@ class Keystore:
             scheme = ModuleRCV.resume(epoch, bytes(s), tuple(tokens))
         except ValueError as exc:
             raise KeystoreError(f"invalid persisted ModuleRCV state: {exc}") from exc
+        self._validate_token_chain(epoch, bytes(s), tuple(bytes(t) for t in tokens))
         self._path = Path(path)
         self._master = bytes(master_key)
         self._scheme = scheme
         key = MRCVKey(epoch=epoch, s=bytes(s), issued_tokens=tuple(bytes(t) for t in tokens))
         self._snapshot = KeystoreSnapshot(key=key, min_creation_epoch=min_creation_epoch)
         self._lock = threading.Lock()
+
+    @staticmethod
+    def _validate_token_chain(epoch: int, s: bytes, tokens: tuple[bytes, ...]) -> None:
+        """Verify every token links the secret pair it claims to link.
+
+        ``resume`` only checks token parsing/headers, so a token from a
+        different chain would load.  Walk backwards from the current
+        secret: deriving each previous secret from the current one and
+        its token fails (or yields a secret the token does not link) for
+        a foreign token.  Cost is linear in the epoch and paid only at
+        load/startup (measured ~0.2 s for 50 epochs); a state with zero
+        tokens is trivially consistent.
+        """
+        if not tokens:
+            return
+        s_new = MRCVKey(epoch=epoch, s=bytes(s), issued_tokens=tuple(tokens)).secret
+        try:
+            for idx in range(epoch - 1, -1, -1):
+                token = tokens[idx]
+                s_old = _derive_previous_secret(s_new, token)
+                if not _token_links(token, s_old, s_new):
+                    raise KeystoreError("state file token chain is inconsistent")
+                s_new = s_old
+        except KeystoreError:
+            raise
+        except Exception as exc:
+            raise KeystoreError("state file token chain is inconsistent") from exc
 
     # -- construction ------------------------------------------------------
 
@@ -316,9 +346,15 @@ class Keystore:
             raise KeystoreError("cannot decrypt state file: wrong master key or corrupt state file") from exc
         try:
             obj = json.loads(plaintext.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        except ValueError as exc:
+            # Covers UnicodeDecodeError, JSONDecodeError, and oversized
+            # integers (a thousands-of-digits epoch is a plain ValueError
+            # from the int-digit limit on newer Pythons).
             raise KeystoreError("state file plaintext is corrupt (not JSON)") from exc
-        if not isinstance(obj, dict) or obj.get("format") != _FORMAT:
+        if not isinstance(obj, dict):
+            raise KeystoreError("state file has an unsupported format")
+        fmt = obj.get("format")
+        if type(fmt) is not int or fmt != _FORMAT:
             raise KeystoreError("state file has an unsupported format")
         epoch = obj.get("epoch")
         if type(epoch) is not int or epoch < 0:

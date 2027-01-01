@@ -19,7 +19,7 @@ does not reveal the new one. Any language can call it over HTTP.
 
 ## What it gives you
 
-- **Records:** 4.6 KB per user.
+- **Records:** about 6.2 KB stored (4.6 KB raw) per user.
 - **Rotation:** one 11.5 KB public update moves every record to the new key.
   The procedure is rotate → rekey all records → retire the old epochs, and none
   of it needs a password.

@@ -126,6 +126,13 @@ at the new epoch (updates are one-way — the old secret and the tokens
 do not yield the new secret) nor forge old-epoch records (every
 creation epoch the stolen key could claim is retired and rejected).
 
+**Caveat:** rekey cannot tell a forged record — made with the stolen
+secret and planted in the database *before* the rekey pass — from a
+genuine one, and will bring it forward to the new epoch like any other
+record. After a key theft, also compare the user table against a
+backup from before the exposure, or force password resets for rows
+changed during the exposure, before trusting the rekeyed database.
+
 **Lockout warning:** retiring *before* the rekey pass has finished
 locks out every user whose record has not been rekeyed yet — their
 logins fail until their record is re-created (e.g. by a password reset

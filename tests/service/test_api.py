@@ -351,13 +351,18 @@ def test_apply_endpoint_cannot_reach_secret(svc, monkeypatch):
     assert r.status_code == 200, r.text
     assert decode_envelope(r.json()["records"][0]).epoch == 1
 
-    # Structural check: the handler source must not reference the key
-    # (it takes one snapshot and uses only its public epoch/tokens).
+    # Structural check: the handler (and the _apply_envelopes helper it
+    # delegates to) must not reference the secret key; snapshots are taken
+    # by the shared stable-snapshot retry wrapper and the helper uses
+    # only the snapshot's public epoch/tokens.
     source = inspect.getsource(app_module)
     segment = source[source.index("async def apply") : source.index("async def rekey")]
-    assert "snapshot()" in segment
-    assert "current_key" not in segment
-    assert ".key" not in segment.replace("keystore", "")
+    helper = source[source.index("def _apply_envelopes") : source.index("def _validate_envelope_entries")]
+    combined = segment + helper
+    assert "_at_stable_snapshot" in segment
+    assert "current_key" not in combined
+    assert ".key" not in combined.replace("keystore", "")
+    assert "snap.tokens" in helper and "snap.epoch" in helper
 
 
 def test_argon_limiter_unit():

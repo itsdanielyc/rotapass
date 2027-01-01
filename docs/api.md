@@ -48,7 +48,7 @@ records created below it are rejected.
 
 `200 {"record": "rpv1.…"}`
 Store `record` as the user's credential string. Treat it as opaque;
-length is about 6.2 KB.
+length is about 6.2 KB stored (4.6 KB raw).
 
 ### `POST /v1/verify`
 
@@ -89,13 +89,18 @@ atomically, then responds
 {"records": ["rpv1.…", "rpv1.…"]}
 ```
 
-`200 {"records": […]}` — each record brought to the current epoch using
-only public tokens; unparsable entries are returned unchanged. At most
-1000 records per call, each entry a string of at most 64 KiB (anything
-else is a `400` for the whole request). Use after rotation to update a
-whole user table in batches, or skip it and let `/v1/verify` refresh
-lazily at login. Note `/v1/apply` keeps each record's creation epoch —
-see `/v1/rekey` for recreating records at the current epoch.
+`200 {"records": […], "failed": [<indices>]}` — each record brought to
+the current epoch using only public tokens. Entries that cannot be
+moved — unparsable, an envelope epoch in the future, or a creation
+epoch below the retirement floor (`min_creation_epoch`) — are returned
+unchanged and listed in `failed` (below-floor entries are *not* moved:
+`/v1/verify` would reject them anyway). Already-current records are
+returned unchanged and are not failures. At most 1000 records per call,
+each entry a string of at most 64 KiB (anything else is a `400` for the
+whole request). Use after rotation to update a whole user table in
+batches, or skip it and let `/v1/verify` refresh lazily at login. Note
+`/v1/apply` keeps each record's creation epoch — see `/v1/rekey` for
+recreating records at the current epoch.
 
 ### `POST /v1/rekey`
 
@@ -107,10 +112,15 @@ see `/v1/rekey` for recreating records at the current epoch.
 to the current epoch with the public tokens and then recreated,
 without the password, as a fresh record created at the current epoch
 (same envelope salt and Argon2 parameters). Entries that cannot be
-rekeyed (unparsable, tampered, created below the retirement floor, or
-from a different key holder) are returned unchanged and listed in
-`failed`. At most 1000 records per call, each entry a string of at most
-64 KiB (anything else is a `400` for the whole request). Run this over
+rekeyed (unparsable, a tampered record body or inconsistent epochs,
+created below the retirement floor, or from a different key holder)
+are returned unchanged and listed in `failed`. A changed salt or
+changed Argon2 parameters cannot be detected here — that would need
+the password — so such an entry is rekeyed as-is (salt and parameters
+are carried over verbatim) and is not listed in `failed`; it will
+simply fail verification later. At most 1000 records per call, each
+entry a string of at most 64 KiB (anything else is a `400` for the
+whole request). Run this over
 every stored record after a rotation, before `/v1/retire` — see
 `docs/keyholder.md` ("Rotating keys").
 
