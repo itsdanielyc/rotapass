@@ -21,13 +21,9 @@ def make_service(tmp_path, name="state.bin", master=None, params=TEST_ONLY, **kw
     master = master or generate_master_key()
     state = tmp_path / name
     ks = Keystore.create(state, master)
-    app = create_app(
-        ks, api_token=API_TOKEN, admin_token=ADMIN_TOKEN, argon_params=params, **kw
-    )
+    app = create_app(ks, api_token=API_TOKEN, admin_token=ADMIN_TOKEN, argon_params=params, **kw)
     client = TestClient(app, raise_server_exceptions=False)
-    return SimpleNamespace(
-        client=client, ks=ks, master=master, state=state, app=app
-    )
+    return SimpleNamespace(client=client, ks=ks, master=master, state=state, app=app)
 
 
 @pytest.fixture()
@@ -60,9 +56,7 @@ def rotate(client):
 
 
 def retire(client, before_epoch):
-    return client.post(
-        "/v1/retire", json={"before_epoch": before_epoch}, headers=ADMIN_HEADERS
-    )
+    return client.post("/v1/retire", json={"before_epoch": before_epoch}, headers=ADMIN_HEADERS)
 
 
 def rekey(client, records):

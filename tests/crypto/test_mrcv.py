@@ -249,9 +249,7 @@ def test_token_errors_are_secret_cbd_and_not_derivable_from_sigma():
     for i in range(_K):
         for j in range(_L):
             alpha = _alpha_array(sigma, i, j)
-            residual = _centred(
-                (betas[i, j] - _inner(alpha, k1.secret) - ((_BASE**j) * k0.secret[i])) % _Q
-            )
+            residual = _centred((betas[i, j] - _inner(alpha, k1.secret) - ((_BASE**j) * k0.secret[i])) % _Q)
             residuals.append(residual)
             sigma_derived.append(_error_poly(sigma, i, j))
     residuals_arr = np.stack(residuals)

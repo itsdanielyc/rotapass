@@ -66,9 +66,7 @@ class Envelope:
     record: bytes
 
 
-def encode_envelope(
-    epoch: int, params: Argon2Params, salt: bytes, record: bytes
-) -> str:
+def encode_envelope(epoch: int, params: Argon2Params, salt: bytes, record: bytes) -> str:
     if type(epoch) is not int or not 0 <= epoch < 1 << 64:
         raise ValueError("epoch out of range")
     if len(salt) != SALT_LEN:
@@ -148,9 +146,7 @@ def record_creation_epoch(record: bytes) -> int | None:
 # -- Public-token-only application (no secret key on this path) -----------
 
 
-def apply_tokens_to_envelope(
-    text: str, tokens: Sequence[bytes], target_epoch: int
-) -> str:
+def apply_tokens_to_envelope(text: str, tokens: Sequence[bytes], target_epoch: int) -> str:
     """Bring one envelope to ``target_epoch`` using only public tokens.
 
     Unparsable or inconsistent entries are returned unchanged.

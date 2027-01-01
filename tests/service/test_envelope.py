@@ -23,8 +23,12 @@ RECORD = b"\x01" + b"\x00" * 8 + b"record-body"
 def _raw_envelope(**over):
     fields = dict(fmt=1, epoch=0, m=64, t=1, p=1, salt=SALT, record=RECORD)
     fields.update(over)
-    return struct.pack(">BQIHB16s", fields["fmt"], fields["epoch"], fields["m"],
-                       fields["t"], fields["p"], fields["salt"]) + fields["record"]
+    return (
+        struct.pack(
+            ">BQIHB16s", fields["fmt"], fields["epoch"], fields["m"], fields["t"], fields["p"], fields["salt"]
+        )
+        + fields["record"]
+    )
 
 
 def _to_env_string(raw: bytes) -> str:

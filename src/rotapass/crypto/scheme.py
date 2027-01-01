@@ -34,9 +34,9 @@ class RotationNotSupported(Exception):
 class SchemeInfo:
     name: str
     ciphertext_independent: bool  # one token for all records
-    post_quantum: bool            # update mechanism resists known quantum attacks
-    integrity: bool               # tampered records are rejected (claimed by the scheme)
-    unidirectional: bool          # token cannot move records back to an older key
+    post_quantum: bool  # update mechanism resists known quantum attacks
+    integrity: bool  # tampered records are rejected (claimed by the scheme)
+    unidirectional: bool  # token cannot move records back to an older key
     notes: str = ""
 
 

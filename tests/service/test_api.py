@@ -68,9 +68,7 @@ def test_create_app_rejects_bad_tokens(tmp_path):
     with pytest.raises(ValueError):
         create_app(ks, api_token=API_TOKEN, admin_token=API_TOKEN)
     with pytest.raises(ValueError):
-        create_app(
-            ks, api_token=API_TOKEN, admin_token=ADMIN_TOKEN, max_concurrent_argon=0
-        )
+        create_app(ks, api_token=API_TOKEN, admin_token=ADMIN_TOKEN, max_concurrent_argon=0)
 
 
 def test_health_needs_no_token(svc):
@@ -107,10 +105,7 @@ def test_missing_and_wrong_tokens_rejected(svc, path, body):
 def test_token_roles_are_separate(svc):
     # API token must not rotate/retire; admin token must not do routine work.
     assert svc.client.post("/v1/rotate", json={}, headers=API_HEADERS).status_code == 403
-    assert (
-        svc.client.post("/v1/retire", json={"before_epoch": 0}, headers=API_HEADERS).status_code
-        == 403
-    )
+    assert svc.client.post("/v1/retire", json={"before_epoch": 0}, headers=API_HEADERS).status_code == 403
     r = svc.client.post(
         "/v1/register",
         json={"user": "a", "password": "pw"},
@@ -118,10 +113,7 @@ def test_token_roles_are_separate(svc):
     )
     assert r.status_code == 401
     assert svc.client.get("/v1/tokens", headers=ADMIN_HEADERS).status_code == 401
-    assert (
-        svc.client.post("/v1/rekey", json={"records": []}, headers=ADMIN_HEADERS).status_code
-        == 401
-    )
+    assert svc.client.post("/v1/rekey", json={"records": []}, headers=ADMIN_HEADERS).status_code == 401
 
 
 def test_register_then_verify_current_epoch_no_refresh(svc):
@@ -137,15 +129,15 @@ def test_verify_never_true_for_wrong_inputs(svc):
     alice = register(svc.client, "alice", "alice-password")
     bob = register(svc.client, "bob", "bob-password")
     cases = [
-        ("alice", "wrong-password", alice),          # wrong password
-        ("mallory", "alice-password", alice),        # wrong user
-        ("alice", "bob-password", bob),              # other user's record+pw
-        ("alice", "alice-password", bob),            # other user's record
-        ("bob", "alice-password", alice),            # swapped
-        ("alice", "alice-password", None),           # null record
-        ("alice", "alice-password", "garbage"),      # garbage record
-        ("alice", "alice-password", ""),             # empty record
-        ("nobody", "whatever", None),                # unknown user
+        ("alice", "wrong-password", alice),  # wrong password
+        ("mallory", "alice-password", alice),  # wrong user
+        ("alice", "bob-password", bob),  # other user's record+pw
+        ("alice", "alice-password", bob),  # other user's record
+        ("bob", "alice-password", alice),  # swapped
+        ("alice", "alice-password", None),  # null record
+        ("alice", "alice-password", "garbage"),  # garbage record
+        ("alice", "alice-password", ""),  # empty record
+        ("nobody", "whatever", None),  # unknown user
     ]
     for user, password, record in cases:
         r = verify(svc.client, user, password, record)
@@ -188,9 +180,7 @@ def test_verify_after_rotation_returns_refreshed_record(svc):
 def test_verify_refreshes_when_argon_params_change(svc):
     old = register(svc.client)
     stronger = Argon2Params(time_cost=1, memory_kib=128, parallelism=1)
-    app2 = create_app(
-        svc.ks, api_token=API_TOKEN, admin_token=ADMIN_TOKEN, argon_params=stronger
-    )
+    app2 = create_app(svc.ks, api_token=API_TOKEN, admin_token=ADMIN_TOKEN, argon_params=stronger)
     client2 = TestClient(app2, raise_server_exceptions=False)
     r = verify(client2, "alice", "correct horse battery staple", old)
     body = r.json()
@@ -340,19 +330,11 @@ def test_apply_brings_records_to_current_epoch(svc):
 
 
 def test_apply_validation(svc):
-    assert svc.client.post(
-        "/v1/apply", json={"records": "nope"}, headers=API_HEADERS
-    ).status_code == 400
-    assert svc.client.post(
-        "/v1/apply", json={}, headers=API_HEADERS
-    ).status_code == 400
-    too_many = svc.client.post(
-        "/v1/apply", json={"records": ["x"] * 1001}, headers=API_HEADERS
-    )
+    assert svc.client.post("/v1/apply", json={"records": "nope"}, headers=API_HEADERS).status_code == 400
+    assert svc.client.post("/v1/apply", json={}, headers=API_HEADERS).status_code == 400
+    too_many = svc.client.post("/v1/apply", json={"records": ["x"] * 1001}, headers=API_HEADERS)
     assert too_many.status_code == 400
-    exactly = svc.client.post(
-        "/v1/apply", json={"records": ["x"] * 1000}, headers=API_HEADERS
-    )
+    exactly = svc.client.post("/v1/apply", json={"records": ["x"] * 1000}, headers=API_HEADERS)
     assert exactly.status_code == 200
     assert exactly.json()["records"] == ["x"] * 1000
 
@@ -365,9 +347,7 @@ def test_apply_endpoint_cannot_reach_secret(svc, monkeypatch):
         raise AssertionError("apply path touched the secret key")
 
     monkeypatch.setattr(Keystore, "current_key", property(boom))
-    r = svc.client.post(
-        "/v1/apply", json={"records": [record]}, headers=API_HEADERS
-    )
+    r = svc.client.post("/v1/apply", json={"records": [record]}, headers=API_HEADERS)
     assert r.status_code == 200, r.text
     assert decode_envelope(r.json()["records"][0]).epoch == 1
 
@@ -442,10 +422,14 @@ def test_concurrent_rotate_and_verify(svc):
     bob = register(svc.client, "bob", "bob-password")
 
     def do_verify(i):
-        user, pw, rec = ("alice", "alice-password", alice) if i % 2 == 0 else (
-            "bob",
-            "bob-password",
-            bob,
+        user, pw, rec = (
+            ("alice", "alice-password", alice)
+            if i % 2 == 0
+            else (
+                "bob",
+                "bob-password",
+                bob,
+            )
         )
         r = verify(svc.client, user, pw, rec)
         assert r.status_code == 200
@@ -490,9 +474,7 @@ def test_persistence_across_restart(tmp_path):
     rotate(svc1.client)
     # Simulate a restart: fresh keystore loaded from disk, fresh app.
     ks2 = Keystore.load(svc1.state, svc1.master)
-    app2 = create_app(
-        ks2, api_token=API_TOKEN, admin_token=ADMIN_TOKEN, argon_params=TEST_ONLY
-    )
+    app2 = create_app(ks2, api_token=API_TOKEN, admin_token=ADMIN_TOKEN, argon_params=TEST_ONLY)
     client2 = TestClient(app2, raise_server_exceptions=False)
     r = verify(client2, "alice", "correct horse battery staple", record)
     assert r.json()["ok"] is True
@@ -589,16 +571,12 @@ def test_malformed_json_never_500(svc):
         ).status_code
         == 400
     )
-    assert (
-        svc.client.post(
-            "/v1/register", content=b"[" * 50000 + b"]" * 50000, headers=h
-        ).status_code
-        in (400, 413)
+    assert svc.client.post("/v1/register", content=b"[" * 50000 + b"]" * 50000, headers=h).status_code in (
+        400,
+        413,
     )
     assert (
-        svc.client.post(
-            "/v1/register", content=b'{"user": NaN, "password": "x"}', headers=h
-        ).status_code
+        svc.client.post("/v1/register", content=b'{"user": NaN, "password": "x"}', headers=h).status_code
         == 400
     )
     assert (
@@ -626,17 +604,10 @@ def test_apply_rekey_entry_validation(svc, path):
         r = svc.client.post(path, json={"records": records}, headers=API_HEADERS)
         assert r.status_code == 400, (path, records)
     # Lone surrogates and non-JSON constants are 400, never 500.
-    assert (
-        svc.client.post(path, content=b'{"records": ["\\ud800"]}', headers=h).status_code
-        == 400
-    )
-    assert (
-        svc.client.post(path, content=b'{"records": [NaN]}', headers=h).status_code == 400
-    )
+    assert svc.client.post(path, content=b'{"records": ["\\ud800"]}', headers=h).status_code == 400
+    assert svc.client.post(path, content=b'{"records": [NaN]}', headers=h).status_code == 400
     # Exactly 64 KiB is accepted (and returned unchanged: not an envelope).
-    ok = svc.client.post(
-        path, json={"records": ["x" * 65_536]}, headers=API_HEADERS
-    )
+    ok = svc.client.post(path, json={"records": ["x" * 65_536]}, headers=API_HEADERS)
     assert ok.status_code == 200, ok.text
     assert ok.json()["records"] == ["x" * 65_536]
 
@@ -702,8 +673,9 @@ def test_params_refresh_respects_retire_during_fresh_hash(tmp_path, monkeypatch)
     old = make_service(tmp_path, name="s.bin", params=Argon2Params(1, 64, 1))
     rec = register(old.client, "alice", "alice-password")
     new = SimpleNamespace(ks=old.ks)
-    app = create_app(old.ks, api_token=API_TOKEN, admin_token=ADMIN_TOKEN,
-                     argon_params=Argon2Params(1, 128, 1))
+    app = create_app(
+        old.ks, api_token=API_TOKEN, admin_token=ADMIN_TOKEN, argon_params=Argon2Params(1, 128, 1)
+    )
     new.client = TestClient(app, raise_server_exceptions=False)
     _hook_argon(monkeypatch, 2, _rotate_and_retire_once(new))  # the fresh-salt hash
     body = verify(new.client, "alice", "alice-password", rec).json()
@@ -802,8 +774,9 @@ def test_verify_limiter_busy_on_params_refresh_with_dead_record(tmp_path, monkey
 
     old = make_service(tmp_path, name="s.bin", params=Argon2Params(1, 64, 1))
     rec = register(old.client, "alice", "alice-password")  # creation 0
-    app = create_app(old.ks, api_token=API_TOKEN, admin_token=ADMIN_TOKEN,
-                     argon_params=Argon2Params(1, 128, 1))
+    app = create_app(
+        old.ks, api_token=API_TOKEN, admin_token=ADMIN_TOKEN, argon_params=Argon2Params(1, 128, 1)
+    )
     client = TestClient(app, raise_server_exceptions=False)
     real = app_mod.argon2id_hash
     calls = {"n": 0}

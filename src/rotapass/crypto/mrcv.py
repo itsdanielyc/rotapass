@@ -255,12 +255,7 @@ def _message_bits_from_digest(digest: bytes) -> np.ndarray:
 
 
 def _build_token(new_epoch: int, sigma: bytes, betas: np.ndarray) -> bytes:
-    return (
-        bytes([_TOKEN_VERSION])
-        + int(new_epoch).to_bytes(8, "big")
-        + bytes(sigma)
-        + _pack_values(betas)
-    )
+    return bytes([_TOKEN_VERSION]) + int(new_epoch).to_bytes(8, "big") + bytes(sigma) + _pack_values(betas)
 
 
 def _parse_token(token: Any) -> tuple[int, bytes, np.ndarray] | None:
@@ -299,9 +294,7 @@ def _make_token(s_old: np.ndarray, s_new: np.ndarray, new_epoch: int) -> bytes:
     for i in range(_K):
         for j in range(_L):
             alpha = _alpha_array(sigma, i, j)
-            betas[i, j] = (
-                _inner(alpha, s_new) + _error_poly(err_seed, i, j) + ((_BASE**j) * s_old[i])
-            ) % _Q
+            betas[i, j] = (_inner(alpha, s_new) + _error_poly(err_seed, i, j) + ((_BASE**j) * s_old[i])) % _Q
     return _build_token(new_epoch, sigma, betas)
 
 
@@ -553,9 +546,7 @@ class ModuleRCV:
         self._next_epoch = 0
 
     @classmethod
-    def resume(
-        cls, epoch: int, s: bytes, issued_tokens: tuple[bytes, ...] | list[bytes]
-    ) -> ModuleRCV:
+    def resume(cls, epoch: int, s: bytes, issued_tokens: tuple[bytes, ...] | list[bytes]) -> ModuleRCV:
         """Rebuild chain state from persisted (epoch, secret, tokens) so
         the next keygen() continues the same chain. Raises ValueError on
         malformed persisted state."""
@@ -633,9 +624,7 @@ class ModuleRCV:
         if not _history_ok(old_key) or not _history_ok(new_key):
             raise ValueError("MRCVKey history is not consecutive from epoch 0")
         if new_key.epoch != old_key.epoch + 1:
-            raise ValueError(
-                f"non-consecutive keys: epoch {old_key.epoch} -> {new_key.epoch}"
-            )
+            raise ValueError(f"non-consecutive keys: epoch {old_key.epoch} -> {new_key.epoch}")
         if tuple(old_key.issued_tokens) != tuple(new_key.issued_tokens[: old_key.epoch]):
             raise ValueError("keys are not consecutive keys from the same chain")
         token = new_key.issued_tokens[old_key.epoch]
@@ -708,9 +697,7 @@ class ModuleRCV:
             current = self.apply(key.issued_tokens[epoch], current)
         if not hmac.compare_digest(current, record):
             return None
-        return _build_record(
-            key.epoch, _deterministic_body_from_m(key.secret, m_prime)
-        )
+        return _build_record(key.epoch, _deterministic_body_from_m(key.secret, m_prime))
 
     def decrypt_bits(self, key: MRCVKey, record: bytes) -> bytes:
         """Test-only decryption under ``key``'s epoch secret: round

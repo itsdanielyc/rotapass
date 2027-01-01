@@ -117,10 +117,7 @@ def test_master_key_decoding_and_env(tmp_path):
         decode_master_key(base64.b64encode(b"short").decode())
     key_file = tmp_path / "master.key"
     key_file.write_text(text)
-    assert (
-        load_master_key_from_env({"ROTAPASS_MASTER_KEY_FILE": str(key_file)})
-        == master
-    )
+    assert load_master_key_from_env({"ROTAPASS_MASTER_KEY_FILE": str(key_file)}) == master
     # File takes precedence over the env var (Docker secrets style).
     other = generate_master_key()
     env = {
@@ -128,10 +125,7 @@ def test_master_key_decoding_and_env(tmp_path):
         "ROTAPASS_MASTER_KEY": base64.b64encode(other).decode(),
     }
     assert load_master_key_from_env(env) == master
-    assert (
-        load_master_key_from_env({"ROTAPASS_MASTER_KEY": base64.b64encode(other).decode()})
-        == other
-    )
+    assert load_master_key_from_env({"ROTAPASS_MASTER_KEY": base64.b64encode(other).decode()}) == other
     with pytest.raises(KeystoreError):
         load_master_key_from_env({})
     with pytest.raises(KeystoreError):
@@ -205,9 +199,7 @@ def test_old_state_format_without_floor_defaults_to_zero(tmp_path):
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
     nonce = os.urandom(12)
-    ct = AESGCM(master).encrypt(
-        nonce, json.dumps(obj).encode(), b"rpv-keyholder-state-v1"
-    )
+    ct = AESGCM(master).encrypt(nonce, json.dumps(obj).encode(), b"rpv-keyholder-state-v1")
     state.write_bytes(nonce + ct)
     loaded = Keystore.load(state, master)
     assert loaded.epoch == 1 and loaded.min_creation_epoch == 0
