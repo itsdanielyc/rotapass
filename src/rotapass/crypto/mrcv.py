@@ -11,10 +11,16 @@ record is 4,617 bytes and updates are one-way in the forward direction.
 
 Ring and parameters: ``R_q = Z_q[X]/(X^256+1)`` with ``q = 8380417``
 (the ML-DSA prime), module rank ``k = 5`` (dimension ``n = 1280``).
-Polynomials are NumPy int64 arrays with coefficients in ``[0, q)``;
-multiplication is ``np.convolve`` followed by the negacyclic fold
-``res[:256] - res[256:]`` mod ``q`` (inputs below ``q`` keep every
-intermediate below ``2^63``).  All randomness comes from SHAKE-256:
+Polynomials are NumPy int64 arrays with coefficients in ``[0, q)``.
+Batched products use a length-512 FFT (see ``_large_spec``): inputs are
+exactly representable float64 integers, convolution coefficients stay
+below ``2^38``, and callers verify the inverse transform lands within
+0.05 of an integer before rounding (observed deviations are <= 2.5e-4
+even for all-``q-1`` operands), falling back to the direct
+``np.convolve`` negacyclic product otherwise.  Expansions of a token's
+public alpha/beta polynomials are cached (at most 32 tokens, thread-safe;
+only public material derived from the token/sigma is ever cached).  All
+randomness comes from SHAKE-256:
 uniform mod-``q`` values by rejection sampling of 23-bit little-endian
 chunks (3 bytes, mask ``0x7FFFFF``, reject ``>= q``) and centred
 binomial errors/secrets with ``eta = 2`` as in ML-KEM (coefficients in
@@ -99,6 +105,8 @@ from __future__ import annotations
 import hashlib
 import hmac
 import os
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any
 
@@ -129,6 +137,36 @@ _RECORD_SIZE = _HEADER_LEN + _BODY_BYTES
 _TOKEN_BETAS = _K * _L * _N
 _TOKEN_SIZE = 1 + 8 + 32 + _TOKEN_BETAS * 3
 
+# A "small" operand for the FFT path: centred magnitudes up to this keep
+# every convolution coefficient below 2^38 in magnitude.
+_SMALL_MAX = 128
+# Inverse-FFT results must land this close to an integer to be rounded.
+_FFT_TOL = 0.05
+# Public-material caches (alpha spectra keyed by sigma, beta spectra and
+# coefficients keyed by the full token bytes).  Bounded LRU, thread-safe;
+# no secret material is ever stored in them.
+_CACHE_MAX = 32
+_cache_lock = threading.Lock()
+_alpha_cache: OrderedDict[bytes, np.ndarray] = OrderedDict()
+_token_cache: OrderedDict[bytes, tuple[bytes, np.ndarray, np.ndarray]] = OrderedDict()
+_POWERS = np.array([_BASE**j for j in range(_L)], dtype=np.int64)
+
+
+def _cache_get(cache: Any, key: bytes) -> Any:
+    with _cache_lock:
+        val = cache.get(key)
+        if val is not None:
+            cache.move_to_end(key)
+        return val
+
+
+def _cache_put(cache: Any, key: bytes, val: Any) -> None:
+    with _cache_lock:
+        cache[key] = val
+        cache.move_to_end(key)
+        while len(cache) > _CACHE_MAX:
+            cache.popitem(last=False)
+
 
 def _len_prefixed(uid: bytes) -> bytes:
     return len(uid).to_bytes(8, "big") + uid
@@ -140,14 +178,19 @@ def _bytes_like(value: Any, what: str) -> bytes:
     raise TypeError(f"{what} must be bytes-like")
 
 
+def _pack_canonical(v: np.ndarray) -> bytes:
+    """Pack coefficients already in [0, q) as 3 bytes little-endian each."""
+    v = np.asarray(v, dtype=np.int64).reshape(-1)
+    out = np.empty((v.size, 3), dtype=np.uint8)
+    out[:, 0] = v
+    out[:, 1] = v >> 8
+    out[:, 2] = v >> 16
+    return out.tobytes()
+
+
 def _pack_values(arr: np.ndarray) -> bytes:
     """Pack coefficients mod q as 3 bytes little-endian each."""
-    v = np.asarray(arr, dtype=np.int64).reshape(-1) % _Q
-    out = np.empty((v.size, 3), dtype=np.uint8)
-    out[:, 0] = v & 0xFF
-    out[:, 1] = (v >> 8) & 0xFF
-    out[:, 2] = (v >> 16) & 0xFF
-    return out.tobytes()
+    return _pack_canonical(np.asarray(arr, dtype=np.int64).reshape(-1) % _Q)
 
 
 def _unpack_values(data: bytes, count: int) -> np.ndarray:
@@ -166,7 +209,7 @@ def _poly_mul(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     return folded % _Q
 
 
-def _inner(a: np.ndarray, s: np.ndarray) -> np.ndarray:
+def _inner_slow(a: np.ndarray, s: np.ndarray) -> np.ndarray:
     total = np.zeros(_N, dtype=np.int64)
     for t in range(_K):
         total = (total + _poly_mul(a[t], s[t])) % _Q
@@ -177,6 +220,108 @@ def _centred(v: np.ndarray) -> np.ndarray:
     """Representatives of Z_q values in (-q/2, q/2]."""
     v = np.asarray(v, dtype=np.int64) % _Q
     return np.where(v <= _HALF_CENTER, v, v - _Q)
+
+
+# -- FFT multiplication ----------------------------------------------------
+# Products are _large_ (< q, hence exact in float64) times _small_
+# (|coeff| <= 128).  A length-512 FFT computes the linear convolution;
+# its coefficients are integers of magnitude <= 256 * 128 * (q-1) < 2^38,
+# far inside float64's exact-integer range, and _folded_coeffs reports
+# the deviation from the nearest integer so callers can fall back to
+# direct convolution if it ever approaches the rounding threshold.
+
+
+def _large_spec(polys: np.ndarray) -> np.ndarray:
+    """rFFT (n=512) of polynomials with coefficients in [0, q)."""
+    arr = np.asarray(polys, dtype=np.int64)
+    spec = np.fft.rfft(arr.reshape(-1, _N).astype(np.float64), n=512, axis=-1)
+    return spec.reshape(arr.shape[:-1] + (257,))
+
+
+def _small_spec(polys: np.ndarray) -> np.ndarray:
+    """rFFT (n=512) of polynomials with small signed coefficients."""
+    return np.fft.rfft(np.asarray(polys, dtype=np.float64), n=512, axis=-1)
+
+
+def _folded_coeffs(spec: np.ndarray, check: bool = True) -> tuple[np.ndarray, float]:
+    """Inverse FFT, round, negacyclic fold.  Returns (coeffs, deviation)
+    where deviation is the largest distance from an integer seen (0.0
+    when ``check`` is false; callers skip the check only where the
+    operand bounds make the FFT rounding error negligible, see
+    ``_inner_coeffs``)."""
+    conv = np.fft.irfft(np.asarray(spec), n=512, axis=-1)
+    if check:
+        rounded = np.rint(conv)
+        ints = rounded.astype(np.int64)[..., : 2 * _N - 1]
+        np.subtract(conv, rounded, out=rounded)
+        np.abs(rounded, out=rounded)
+        dev = float(rounded.max(initial=0.0)) if conv.size else 0.0
+    else:
+        np.rint(conv, out=conv)
+        ints = conv.astype(np.int64)[..., : 2 * _N - 1]
+        dev = 0.0
+    # ints is freshly owned, so fold in place on its first-256 view
+    # (source columns 256.. are disjoint from destination 0..254).
+    folded = ints[..., :_N]
+    folded[..., : _N - 1] -= ints[..., _N:]
+    return folded, dev
+
+
+def _inner_coeffs(
+    alpha_spec: np.ndarray, s_centred: np.ndarray, check: bool = True
+) -> tuple[np.ndarray, float]:
+    """Exact (unreduced) inner-product coeffs for stacked alpha spectra
+    (..., k, 257) against centred small secret polys (k, 256).  With
+    ``check=False`` (only for |s| <= 2, where coefficients stay below
+    2^33 and observed FFT deviations are <= 2e-7) the deviation check
+    is skipped and 0.0 is returned."""
+    spec = np.asarray(alpha_spec)
+    flat = spec.reshape(-1, spec.shape[-2], 257)
+    acc = np.einsum("atf,tf->af", flat, _small_spec(s_centred))
+    coeffs, dev = _folded_coeffs(acc, check=check)
+    return coeffs.reshape(spec.shape[:-2] + (_N,)), dev
+
+
+def _inner_coeffs_single(
+    a_arr: np.ndarray, s_centred: np.ndarray, check: bool = True
+) -> tuple[np.ndarray, float]:
+    """``_inner_coeffs`` for one (k, 256) pair, with both operands'
+    spectra computed in a single rFFT call."""
+    buf = np.empty((2 * _K, _N), dtype=np.float64)
+    buf[:_K] = a_arr
+    buf[_K:] = s_centred
+    spec = np.fft.rfft(buf, n=512, axis=-1)
+    acc = (spec[:_K] * spec[_K:]).sum(axis=0)
+    coeffs, dev = _folded_coeffs(acc[None], check=check)
+    return coeffs[0], dev
+
+
+def _centred_small(v: np.ndarray) -> tuple[np.ndarray, bool, int]:
+    """Centred form of ``v``, whether it is a small operand (<= 128),
+    and its largest centred magnitude."""
+    arr = np.asarray(v, dtype=np.int64)
+    if arr.size and int(arr.min(initial=0)) >= 0 and int(arr.max(initial=0)) < _Q:
+        c = np.where(arr <= _HALF_CENTER, arr, arr - _Q)
+    else:
+        c = _centred(arr)
+    maxabs = int(np.abs(c).max(initial=0)) if c.size else 0
+    return c, maxabs <= _SMALL_MAX, maxabs
+
+
+def _inner(a: np.ndarray, s: np.ndarray) -> np.ndarray:
+    a_arr = np.asarray(a, dtype=np.int64)
+    s_arr = np.asarray(s, dtype=np.int64)
+    if a_arr.shape != (_K, _N) or s_arr.shape != (_K, _N):
+        return _inner_slow(a_arr, s_arr)
+    if int(a_arr.min(initial=0)) < 0 or int(a_arr.max(initial=0)) >= _Q:
+        return _inner_slow(a_arr, s_arr)
+    s_centred, small, maxabs = _centred_small(s_arr)
+    if not small:
+        return _inner_slow(a_arr, s_arr)
+    coeffs, dev = _inner_coeffs_single(a_arr, s_centred, check=maxabs > 2)
+    if dev > _FFT_TOL:
+        return _inner_slow(a_arr, s_arr)
+    return coeffs % _Q
 
 
 # -- SHAKE-256 sampling ----------------------------------------------------
@@ -196,15 +341,32 @@ def _uniform_mod_q(seed: bytes, count: int) -> np.ndarray:
     while filled < count:
         need = count - filled
         draws = need + 64
-        buf = shake.digest(offset + draws * 3)[offset : offset + draws * 3]
+        # Read the 3-byte chunks as a strided u32 view (stride 3): each
+        # u32's 4th byte is the next chunk's first byte, and the 23-bit
+        # mask discards it.  The +4 lookahead bytes keep the last read
+        # in bounds; the stream offset still advances by draws*3.
+        buf = shake.digest(offset + draws * 3 + 4)[offset : offset + draws * 3 + 4]
         offset += draws * 3
-        a = np.frombuffer(buf, dtype=np.uint8).reshape(-1, 3).astype(np.int64)
-        vals = (a[:, 0] | (a[:, 1] << 8) | (a[:, 2] << 16)) & 0x7FFFFF
+        vals = np.ndarray(shape=(draws,), dtype="<u4", buffer=buf, strides=(3,)) & 0x7FFFFF
         vals = vals[vals < _Q]
         take = min(int(vals.size), need)
         out[filled : filled + take] = vals[:take]
         filled += take
     return out
+
+
+# Per-byte CBD(2) contribution of its two 4-bit groups, MSB first (the
+# bit order of the SHAKE stream read by _cbd_from_seed).
+_cbd_bits = np.unpackbits(np.arange(256, dtype=np.uint8)).reshape(256, 8).astype(np.int64)
+_CBD_BYTE_PAIRS = np.stack(
+    [
+        _cbd_bits[:, 0] + _cbd_bits[:, 1] - _cbd_bits[:, 2] - _cbd_bits[:, 3],
+        _cbd_bits[:, 4] + _cbd_bits[:, 5] - _cbd_bits[:, 6] - _cbd_bits[:, 7],
+    ],
+    axis=1,
+)
+del _cbd_bits
+_CBD_BYTE_PAIRS_MOD_Q = _CBD_BYTE_PAIRS % _Q
 
 
 def _cbd_from_seed(seed: bytes, count: int) -> np.ndarray:
@@ -215,9 +377,8 @@ def _cbd_from_seed(seed: bytes, count: int) -> np.ndarray:
         return np.empty(0, dtype=np.int64)
     nbits = count * 4
     buf = hashlib.shake_256(bytes(seed)).digest((nbits + 7) // 8)
-    bits = np.unpackbits(np.frombuffer(buf, dtype=np.uint8))[:nbits].reshape(count, 4)
-    bits = bits.astype(np.int64)
-    return bits[:, 0] + bits[:, 1] - bits[:, 2] - bits[:, 3]
+    pairs = _CBD_BYTE_PAIRS[np.frombuffer(buf, dtype=np.uint8)]
+    return pairs.reshape(-1)[:count]
 
 
 def _alpha_array(sigma: bytes, i: int, j: int) -> np.ndarray:
@@ -230,9 +391,24 @@ def _error_poly(err_seed: bytes, i: int, j: int) -> np.ndarray:
     return _cbd_from_seed(seed, _N)
 
 
+def _error_polys(err_seed: bytes) -> np.ndarray:
+    """All token errors (k,l,256) with one table lookup over the joined
+    SHAKE streams (identical values to ``_error_poly`` per (i,j))."""
+    bufs = [
+        hashlib.shake_256(b"rpv-mrcv-tok-err" + bytes(err_seed) + bytes((i, j))).digest((_N * 4 + 7) // 8)
+        for i in range(_K)
+        for j in range(_L)
+    ]
+    pairs = _CBD_BYTE_PAIRS[np.frombuffer(b"".join(bufs), dtype=np.uint8)]
+    return pairs.reshape(-1)[: _K * _L * _N].reshape(_K, _L, _N)
+
+
 def _sample_secret() -> np.ndarray:
-    vals = _cbd_from_seed(b"rpv-mrcv-sk" + os.urandom(32), _SECRET_COEFFS)
-    return (vals % _Q).reshape(_K, _N)
+    # Mod-q table: identical values to CBD-then-%q without a division pass.
+    seed = b"rpv-mrcv-sk" + os.urandom(32)
+    buf = hashlib.shake_256(seed).digest((_SECRET_COEFFS * 4 + 7) // 8)
+    vals = _CBD_BYTE_PAIRS_MOD_Q[np.frombuffer(buf, dtype=np.uint8)].reshape(-1)
+    return vals.reshape(_K, _N)
 
 
 def _message_digest(uid: bytes, x: bytes) -> bytes:
@@ -255,7 +431,8 @@ def _message_bits_from_digest(digest: bytes) -> np.ndarray:
 
 
 def _build_token(new_epoch: int, sigma: bytes, betas: np.ndarray) -> bytes:
-    return bytes([_TOKEN_VERSION]) + int(new_epoch).to_bytes(8, "big") + bytes(sigma) + _pack_values(betas)
+    # Callers pass betas already reduced mod q.
+    return bytes([_TOKEN_VERSION]) + int(new_epoch).to_bytes(8, "big") + bytes(sigma) + _pack_canonical(betas)
 
 
 def _parse_token(token: Any) -> tuple[int, bytes, np.ndarray] | None:
@@ -287,31 +464,97 @@ def _token_header_ok(token: Any, expected_epoch: int) -> bool:
     return int.from_bytes(tok[1:9], "big") == expected_epoch
 
 
+def _alpha_entry(sigma: bytes) -> np.ndarray:
+    """Alpha FFT spectra (k,l,k,257) for ``sigma``, cached.  Alpha is a
+    public function of sigma only.  Blocks are written straight into
+    the FFT input buffer (no stacked int64 copy)."""
+    key = bytes(sigma)
+    hit = _cache_get(_alpha_cache, key)
+    if hit is not None:
+        return hit
+    flat = np.empty((_K * _L * _K, _N), dtype=np.float64)
+    idx = 0
+    for i in range(_K):
+        for j in range(_L):
+            flat[idx : idx + _K] = _alpha_array(key, i, j)
+            idx += _K
+    spec = np.fft.rfft(flat, n=512, axis=-1).reshape(_K, _L, _K, 257)
+    _cache_put(_alpha_cache, key, spec)
+    return spec
+
+
+def _token_entry(tok: bytes) -> tuple[bytes, np.ndarray, np.ndarray] | None:
+    """(sigma, betas int32 (k,l,256), beta FFT spectra) for a token,
+    cached by the full token bytes; None when the token is malformed
+    (exactly the ``_parse_token`` rejection cases)."""
+    hit = _cache_get(_token_cache, tok)
+    if hit is not None:
+        return hit
+    parsed = _parse_token(tok)
+    if parsed is None:
+        return None
+    _epoch, sigma, betas = parsed
+    entry = (sigma, betas.astype(np.int32), _large_spec(betas))
+    _cache_put(_token_cache, tok, entry)
+    return entry
+
+
 def _make_token(s_old: np.ndarray, s_new: np.ndarray, new_epoch: int) -> bytes:
     sigma = os.urandom(32)
     err_seed = os.urandom(32)  # secret; discarded, never derived from sigma
-    betas = np.empty((_K, _L, _N), dtype=np.int64)
-    for i in range(_K):
-        for j in range(_L):
-            alpha = _alpha_array(sigma, i, j)
-            betas[i, j] = (_inner(alpha, s_new) + _error_poly(err_seed, i, j) + ((_BASE**j) * s_old[i])) % _Q
-    return _build_token(new_epoch, sigma, betas)
+    alpha_spec = _alpha_entry(sigma)
+    s_new_arr = np.asarray(s_new, dtype=np.int64)
+    inner_coeffs: np.ndarray | None = None
+    if s_new_arr.shape == (_K, _N):
+        s_centred, small, maxabs = _centred_small(s_new_arr)
+        if small:
+            coeffs, dev = _inner_coeffs(alpha_spec, s_centred, check=maxabs > 2)
+            if dev <= _FFT_TOL:
+                inner_coeffs = coeffs
+    if inner_coeffs is None:
+        inner_coeffs = np.stack(
+            [_inner_slow(_alpha_array(sigma, i, j), s_new_arr) for i in range(_K) for j in range(_L)]
+        ).reshape(_K, _L, _N)
+    errors = _error_polys(err_seed)
+    term = np.asarray(s_old, dtype=np.int64)[:, None, :] * _POWERS[None, :, None]
+    betas = inner_coeffs
+    betas += errors
+    betas += term
+    betas %= _Q
+    token = _build_token(new_epoch, sigma, betas)
+    _cache_put(_token_cache, token, (sigma, betas.astype(np.int32), _large_spec(betas)))
+    return token
 
 
 def _token_links(token: bytes, s_old: np.ndarray, s_new: np.ndarray) -> bool:
     """Check beta_ij - <alpha_ij, s_new> - B^j s_old[i] is a CBD error."""
-    parsed = _parse_token(token)
-    if parsed is None:
+    if not isinstance(token, (bytes, bytearray, memoryview)):
         return False
-    _epoch, sigma, betas = parsed
-    for i in range(_K):
-        for j in range(_L):
-            alpha = _alpha_array(sigma, i, j)
-            residual = (betas[i, j] - _inner(alpha, s_new) - ((_BASE**j) * s_old[i])) % _Q
-            centred = _centred(residual)
-            if int(np.abs(centred).max()) > 2:
-                return False
-    return True
+    entry = _token_entry(bytes(token))
+    if entry is None:
+        return False
+    sigma, betas, _beta_spec = entry
+    s_new_arr = np.asarray(s_new, dtype=np.int64)
+    s_old_arr = np.asarray(s_old, dtype=np.int64)
+    inner_coeffs: np.ndarray | None = None
+    if s_new_arr.shape == (_K, _N) and s_old_arr.shape == (_K, _N):
+        s_centred, small, maxabs = _centred_small(s_new_arr)
+        if small:
+            alpha_spec = _alpha_entry(sigma)
+            coeffs, dev = _inner_coeffs(alpha_spec, s_centred, check=maxabs > 2)
+            if dev <= _FFT_TOL:
+                inner_coeffs = coeffs
+    if inner_coeffs is None:
+        for i in range(_K):
+            for j in range(_L):
+                alpha = _alpha_array(sigma, i, j)
+                residual = (betas[i, j] - _inner_slow(alpha, s_new_arr) - ((_BASE**j) * s_old_arr[i])) % _Q
+                if int(np.abs(_centred(residual)).max(initial=0)) > 2:
+                    return False
+        return True
+    term = s_old_arr[:, None, :] * _POWERS[None, :, None]
+    centred = _centred(betas.astype(np.int64) - inner_coeffs - term)
+    return int(np.abs(centred).max(initial=0)) <= 2
 
 
 def _derive_previous_secret(s_new: np.ndarray, token: bytes) -> np.ndarray:
@@ -321,25 +564,56 @@ def _derive_previous_secret(s_new: np.ndarray, token: bytes) -> np.ndarray:
     coefficients/remainders fall outside the CBD(2) range, which for an
     honest token never happens.
     """
-    parsed = _parse_token(token)
-    if parsed is None:
+    if not isinstance(token, (bytes, bytearray, memoryview)):
         raise ValueError("malformed token")
-    _epoch, sigma, betas = parsed
+    entry = _token_entry(bytes(token))
+    if entry is None:
+        raise ValueError("malformed token")
+    sigma, betas, _beta_spec = entry
+    s_new_arr = np.asarray(s_new, dtype=np.int64)
+    coeffs: np.ndarray | None = None
+    if s_new_arr.shape == (_K, _N):
+        s_centred, small, maxabs = _centred_small(s_new_arr)
+        if small:
+            alpha_spec = _alpha_entry(sigma)
+            top_coeffs, dev = _inner_coeffs(alpha_spec[:, _L - 1], s_centred, check=maxabs > 2)
+            if dev <= _FFT_TOL:
+                coeffs = top_coeffs
+    if coeffs is None:
+        coeffs = np.stack([_inner_slow(_alpha_array(sigma, i, _L - 1), s_new_arr) for i in range(_K)])
+    return _quot_from_coeffs(betas[:, _L - 1], coeffs) % _Q
+
+
+def _quot_from_coeffs(betas_top: np.ndarray, coeffs: np.ndarray) -> np.ndarray:
+    """Centred quotient (in [-2, 2] when no error) of
+    (beta_top - <alpha_top, s>) / B^(l-1), raising ValueError when the
+    quotient or remainder leaves the CBD(2) range."""
     top = _BASE ** (_L - 1)  # 2^16
-    s_old = np.empty((_K, _N), dtype=np.int64)
-    for i in range(_K):
-        alpha = _alpha_array(sigma, i, _L - 1)
-        diff = _centred((betas[i, _L - 1] - _inner(alpha, s_new)) % _Q)
-        quot = np.where(
-            diff >= 0,
-            (diff + top // 2) // top,
-            -(((-diff) + top // 2) // top),
-        )
-        rem = diff - quot * top
-        if int(np.abs(quot).max()) > 2 or int(np.abs(rem).max()) > 2:
-            raise ValueError("token does not match s_new (backward derivation out of range)")
-        s_old[i] = quot % _Q
-    return s_old
+    diff = _centred(betas_top.astype(np.int64) - coeffs)
+    # Round half away from zero as quot_mag with the sign of diff (the
+    # same quotient as the per-sign formula, one division instead of two).
+    quot_mag = (np.abs(diff) + top // 2) // top
+    quot = np.where(diff >= 0, quot_mag, -quot_mag)
+    rem = diff - quot * top
+    if int(np.abs(quot).max(initial=0)) > 2 or int(np.abs(rem).max(initial=0)) > 2:
+        raise ValueError("token does not match s_new (backward derivation out of range)")
+    return quot
+
+
+def _derive_previous_centred(s_centred: np.ndarray, token: Any) -> np.ndarray:
+    """Backward derivation in centred form for the verify/rekey loops:
+    ``s_centred`` must lie in [-2, 2] (validated keys and previous
+    derivations guarantee this), and the result is the centred previous
+    secret, ready for the next step without re-centring/re-modding."""
+    if not isinstance(token, (bytes, bytearray, memoryview)):
+        raise ValueError("malformed token")
+    entry = _token_entry(bytes(token))
+    if entry is None:
+        raise ValueError("malformed token")
+    sigma, betas, _beta_spec = entry
+    alpha_spec = _alpha_entry(sigma)
+    coeffs, _dev = _inner_coeffs(alpha_spec[:, _L - 1], s_centred, check=False)
+    return _quot_from_coeffs(betas[:, _L - 1], coeffs)
 
 
 def _decompose(a_i: np.ndarray) -> np.ndarray:
@@ -352,7 +626,23 @@ def _decompose(a_i: np.ndarray) -> np.ndarray:
     return np.stack([d0, d1, d2])
 
 
-def _apply_body(
+def _decompose_all(a: np.ndarray) -> np.ndarray:
+    """Balanced base-256 digits of every centred ``a`` row, flattened
+    i-major to (k*l, 256) in [-128, 128); same digits as ``_decompose``
+    applied row-wise.  Precondition: values in [0, q) (all callers pass
+    parsed or freshly reduced rows; ``_apply_body`` checks).  Digit
+    extraction uses &255 / >>8 instead of %256 / //256: c - d0 is an
+    exact multiple of 256, so the arithmetic shift is exact."""
+    v = np.asarray(a, dtype=np.int64)
+    c = np.where(v <= _HALF_CENTER, v, v - _Q)
+    d0 = ((c + 128) & 0xFF) - 128
+    q1 = (c - d0) >> 8
+    d1 = ((q1 + 128) & 0xFF) - 128
+    d2 = (q1 - d1) >> 8
+    return np.stack([d0, d1, d2], axis=-2).reshape(-1, _N)
+
+
+def _apply_body_slow(
     a: np.ndarray, b: np.ndarray, sigma: bytes, betas: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:
     a_new = np.zeros((_K, _N), dtype=np.int64)
@@ -368,6 +658,60 @@ def _apply_body(
                 a_new[t] = (a_new[t] - _poly_mul(d, alpha[t])) % _Q
             b_new = (b_new - _poly_mul(d, betas[i, j])) % _Q
     return a_new, b_new
+
+
+def _apply_with_specs(
+    a: np.ndarray,
+    b: np.ndarray,
+    alpha_spec: np.ndarray,
+    beta_spec: np.ndarray,
+    slow_args: tuple[bytes, np.ndarray],
+) -> tuple[np.ndarray, np.ndarray]:
+    """One key switch in the FFT domain: digit spectra are multiplied
+    against the cached alpha/beta spectra and accumulated there, so a
+    single inverse transform (k+1 polys) finishes the switch."""
+    digits = _decompose_all(a)
+    d_spec = _small_spec(digits)
+    acc_a = np.einsum("if,itf->tf", d_spec, alpha_spec.reshape(_K * _L, _K, 257))
+    acc_b = np.einsum("if,if->f", d_spec, beta_spec.reshape(_K * _L, 257))
+    acc = np.concatenate([acc_a, acc_b[None]], axis=0)
+    coeffs, dev = _folded_coeffs(acc)
+    if dev > _FFT_TOL:
+        return _apply_body_slow(a, b, slow_args[0], slow_args[1])
+    a_new = (-coeffs[:_K]) % _Q
+    b_new = (np.asarray(b, dtype=np.int64) % _Q - coeffs[_K]) % _Q
+    return a_new, b_new
+
+
+def _apply_body(
+    a: np.ndarray, b: np.ndarray, sigma: bytes, betas: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    a_arr = np.asarray(a, dtype=np.int64)
+    betas_arr = np.asarray(betas, dtype=np.int64)
+    if (
+        a_arr.shape != (_K, _N)
+        or betas_arr.shape != (_K, _L, _N)
+        or int(a_arr.min(initial=0)) < 0
+        or int(a_arr.max(initial=0)) >= _Q
+        or int(betas_arr.min(initial=0)) < 0
+        or int(betas_arr.max(initial=0)) >= _Q
+    ):
+        return _apply_body_slow(a_arr, b, sigma, betas_arr)
+    alpha_spec = _alpha_entry(sigma)
+    return _apply_with_specs(a_arr, b, alpha_spec, _large_spec(betas_arr), (bytes(sigma), betas_arr))
+
+
+def _apply_token_arrays(a: np.ndarray, b: np.ndarray, token: Any) -> tuple[np.ndarray, np.ndarray]:
+    """Array-domain key switch for a stored token (used by verify/rekey so
+    intermediate records are never packed/unpacked between epochs)."""
+    if not isinstance(token, (bytes, bytearray, memoryview)):
+        raise ValueError("malformed token")
+    entry = _token_entry(bytes(token))
+    if entry is None:
+        raise ValueError("malformed token")
+    sigma, betas, beta_spec = entry
+    alpha_spec = _alpha_entry(sigma)
+    return _apply_with_specs(a, b, alpha_spec, beta_spec, (sigma, betas))
 
 
 # -- record layout ---------------------------------------------------------
@@ -402,22 +746,41 @@ def _parse_record_header(record: Any) -> tuple[int, bytes] | None:
     return int.from_bytes(rec[1:9], "big"), rec[_HEADER_LEN:]
 
 
+def _deterministic_arrays_from_m(s: np.ndarray, m_digest: bytes) -> tuple[np.ndarray, np.ndarray]:
+    """(a, b) arrays of the deterministic body for digest ``m`` under ``s``."""
+    if len(m_digest) != 32:
+        raise ValueError("message digest must be 32 bytes")
+    s_arr = np.asarray(s, dtype=np.int64)
+    if s_arr.shape != (_K, _N) or int(s_arr.min(initial=0)) < 0 or int(s_arr.max(initial=0)) >= _Q:
+        s_arr = s_arr % _Q
+    k_fo = hashlib.sha256(_FO_DOMAIN + _pack_canonical(s_arr)).digest()
+    rho = hmac.new(k_fo, bytes(m_digest), hashlib.sha256).digest()
+    a = _uniform_mod_q(b"rpv-mrcv-enc-a" + rho, _K * _N).reshape(_K, _N)
+    e = _cbd_from_seed(b"rpv-mrcv-enc-e" + rho, _N)
+    m = _message_bits_from_digest(m_digest)
+    # s_arr is already reduced mod q, so its centred form needs no re-mod;
+    # fall back to the checked _inner for non-small secrets.
+    s_centred = np.where(s_arr <= _HALF_CENTER, s_arr, s_arr - _Q)
+    inner: np.ndarray | None = None
+    maxabs = int(np.abs(s_centred).max(initial=0)) if s_centred.size else 0
+    if s_arr.shape == (_K, _N) and maxabs <= _SMALL_MAX:
+        coeffs, dev = _inner_coeffs_single(a, s_centred, check=maxabs > 2)
+        if dev <= _FFT_TOL:
+            inner = coeffs % _Q
+    if inner is None:
+        inner = _inner(a, s_arr)
+    b = (inner + e + _HALF * m) % _Q
+    return a, b
+
+
 def _deterministic_body_from_m(s: np.ndarray, m_digest: bytes) -> bytes:
     """Deterministic body for message digest ``m`` under secret ``s``.
 
     Shared by protect/verify/rekey: ``rho`` is keyed by ``m`` alone, so
     any of them can recompute the body given only ``s`` and ``m``.
     """
-    if len(m_digest) != 32:
-        raise ValueError("message digest must be 32 bytes")
-    s_arr = np.asarray(s, dtype=np.int64) % _Q
-    k_fo = hashlib.sha256(_FO_DOMAIN + _pack_values(s_arr)).digest()
-    rho = hmac.new(k_fo, bytes(m_digest), hashlib.sha256).digest()
-    a = _uniform_mod_q(b"rpv-mrcv-enc-a" + rho, _K * _N).reshape(_K, _N)
-    e = _cbd_from_seed(b"rpv-mrcv-enc-e" + rho, _N)
-    m = _message_bits_from_digest(m_digest)
-    b = (_inner(a, s_arr) + e + _HALF * m) % _Q
-    return _pack_values(a) + _pack_values(b)
+    a, b = _deterministic_arrays_from_m(s, m_digest)
+    return _pack_canonical(a) + _pack_canonical(b)
 
 
 def _deterministic_body(s: np.ndarray, uid: bytes, x: bytes) -> bytes:
@@ -434,32 +797,40 @@ def _decrypt_poly_bits(s: np.ndarray, a: np.ndarray, b: np.ndarray) -> bytes:
     return np.packbits(bits).tobytes()
 
 
-def _history_ok(key: Any) -> bool:
+def _validated_secret(key: Any) -> np.ndarray | None:
+    """The key's secret array when the whole key history is valid (the
+    ``_history_ok`` checks), else None.  Lets callers validate and use
+    the secret without unpacking it twice.  With values < q already
+    established, centred coefficients lie in [-2, 2] exactly when
+    arr <= 2 or arr >= q-2."""
     if not isinstance(key, MRCVKey):
-        return False
+        return None
     try:
         epoch = key.epoch
         if type(epoch) is not int or epoch < 0:
-            return False
+            return None
         if not isinstance(key.s, (bytes, bytearray, memoryview)):
-            return False
+            return None
         if len(key.s) != _SECRET_BYTES:
-            return False
+            return None
         arr = _unpack_values(bytes(key.s), _SECRET_COEFFS)
         if int(arr.max()) >= _Q:
-            return False
-        centred = _centred(arr)
-        if int(centred.min()) < -2 or int(centred.max()) > 2:
-            return False
+            return None
+        if bool(((arr > 2) & (arr < _Q - 2)).any()):
+            return None
         toks = key.issued_tokens
         if not isinstance(toks, (tuple, list)) or len(toks) != epoch:
-            return False
+            return None
         for idx, tok in enumerate(toks):
             if not _token_header_ok(tok, idx + 1):
-                return False
-        return True
+                return None
+        return arr.reshape(_K, _N)
     except Exception:
-        return False
+        return None
+
+
+def _history_ok(key: Any) -> bool:
+    return _validated_secret(key) is not None
 
 
 @dataclass(frozen=True)
@@ -586,7 +957,7 @@ class ModuleRCV:
         self._next_epoch += 1
         return MRCVKey(
             epoch=epoch,
-            s=_pack_values(s_new),
+            s=_pack_canonical(s_new),
             issued_tokens=tuple(self._tokens),
         )
 
@@ -594,13 +965,14 @@ class ModuleRCV:
         """Deterministic record for (uid, x) created at ``key.epoch``."""
         if not isinstance(key, MRCVKey):
             raise TypeError("key must be an MRCVKey from this scheme's keygen()")
-        if not _history_ok(key):
+        s = _validated_secret(key)
+        if s is None:
             raise ValueError("MRCVKey history is not consecutive from epoch 0")
         uid = _bytes_like(uid, "uid")
         x = _bytes_like(x, "x")
         if len(x) != X_LEN:
             raise ValueError(f"x must be {X_LEN} bytes (Argon2id output)")
-        return _build_record(key.epoch, _deterministic_body(key.secret, uid, x))
+        return _build_record(key.epoch, _deterministic_body(s, uid, x))
 
     def verify(self, key: MRCVKey, uid: bytes, x: bytes, record: bytes) -> bool:
         """Exact-recomputation check.  Returns False on any malformation
@@ -621,14 +993,16 @@ class ModuleRCV:
         a CBD(2) error)."""
         if not isinstance(old_key, MRCVKey) or not isinstance(new_key, MRCVKey):
             raise TypeError("keys must be MRCVKeys from this scheme's keygen()")
-        if not _history_ok(old_key) or not _history_ok(new_key):
+        s_old = _validated_secret(old_key)
+        s_new = _validated_secret(new_key)
+        if s_old is None or s_new is None:
             raise ValueError("MRCVKey history is not consecutive from epoch 0")
         if new_key.epoch != old_key.epoch + 1:
             raise ValueError(f"non-consecutive keys: epoch {old_key.epoch} -> {new_key.epoch}")
         if tuple(old_key.issued_tokens) != tuple(new_key.issued_tokens[: old_key.epoch]):
             raise ValueError("keys are not consecutive keys from the same chain")
         token = new_key.issued_tokens[old_key.epoch]
-        if not _token_links(token, old_key.secret, new_key.secret):
+        if not _token_links(token, s_old, s_new):
             raise ValueError("keys are not consecutive keys from the same chain")
         return [token] * len(headers)
 
@@ -636,16 +1010,17 @@ class ModuleRCV:
         """DB side of rotation: deterministic key switch, no key needed,
         creation epoch kept."""
         token = _bytes_like(token, "token")
-        parsed_token = _parse_token(token)
-        if parsed_token is None:
+        entry = _token_entry(token)
+        if entry is None:
             raise ValueError(f"expected {_TOKEN_SIZE} token bytes, got {len(token)}")
         parsed = _parse_record(record)
         if parsed is None:
             raise ValueError("malformed record")
         c, a, b = parsed
-        _epoch, sigma, betas = parsed_token
-        a_new, b_new = _apply_body(a, b, sigma, betas)
-        return _build_record(c, _pack_values(a_new) + _pack_values(b_new))
+        sigma, betas, beta_spec = entry
+        alpha_spec = _alpha_entry(sigma)
+        a_new, b_new = _apply_with_specs(a, b, alpha_spec, beta_spec, (sigma, betas))
+        return _build_record(c, _pack_canonical(a_new) + _pack_canonical(b_new))
 
     def refresh(self, key: MRCVKey, uid: bytes, x: bytes, record: bytes) -> bytes | None:
         """If ``record`` verifies, return a fresh record created at
@@ -677,7 +1052,8 @@ class ModuleRCV:
             return None
 
     def _rekey(self, key: MRCVKey, record: bytes) -> bytes | None:
-        if not isinstance(key, MRCVKey) or not _history_ok(key):
+        s_current = _validated_secret(key)
+        if s_current is None:
             return None
         record = _bytes_like(record, "record")
         parsed = _parse_record(record)
@@ -686,36 +1062,40 @@ class ModuleRCV:
         c, a, b = parsed
         if c > key.epoch:
             return None
-        m_prime = _decrypt_poly_bits(key.secret, a, b)
+        m_prime = _decrypt_poly_bits(s_current, a, b)
         if len(m_prime) != 32:
             return None
-        s_c = key.secret
+        # Validated secrets are CBD: keep the backward chain centred.
+        s_c = np.where(s_current <= _HALF_CENTER, s_current, s_current - _Q)
         for epoch in range(key.epoch, c, -1):
-            s_c = _derive_previous_secret(s_c, key.issued_tokens[epoch - 1])
-        current = _build_record(c, _deterministic_body_from_m(s_c, m_prime))
+            s_c = _derive_previous_centred(s_c, key.issued_tokens[epoch - 1])
+        a_cur, b_cur = _deterministic_arrays_from_m(s_c, m_prime)
         for epoch in range(c, key.epoch):
-            current = self.apply(key.issued_tokens[epoch], current)
+            a_cur, b_cur = _apply_token_arrays(a_cur, b_cur, key.issued_tokens[epoch])
+        current = _build_record(c, _pack_canonical(a_cur) + _pack_canonical(b_cur))
         if not hmac.compare_digest(current, record):
             return None
-        return _build_record(key.epoch, _deterministic_body_from_m(key.secret, m_prime))
+        return _build_record(key.epoch, _deterministic_body_from_m(s_current, m_prime))
 
     def decrypt_bits(self, key: MRCVKey, record: bytes) -> bytes:
         """Test-only decryption under ``key``'s epoch secret: round
         ``b - <a, s>`` to the nearest of {0, q/2}.  Not used by verify."""
         if not isinstance(key, MRCVKey):
             raise TypeError("key must be an MRCVKey from this scheme's keygen()")
-        if not _history_ok(key):
+        s = _validated_secret(key)
+        if s is None:
             raise ValueError("MRCVKey history is not consecutive from epoch 0")
         parsed = _parse_record(record)
         if parsed is None:
             raise ValueError("malformed record")
         _c, a, b = parsed
-        return _decrypt_poly_bits(key.secret, a, b)
+        return _decrypt_poly_bits(s, a, b)
 
     # -- internals ----------------------------------------------------------
 
     def _verify(self, key: MRCVKey, uid: bytes, x: bytes, record: bytes) -> bool:
-        if not isinstance(key, MRCVKey) or not _history_ok(key):
+        s_current = _validated_secret(key)
+        if s_current is None:
             return False
         uid = _bytes_like(uid, "uid")
         x = _bytes_like(x, "x")
@@ -728,10 +1108,11 @@ class ModuleRCV:
         c, _body = parsed
         if c > key.epoch:
             return False
-        s_c = key.secret
+        s_c = np.where(s_current <= _HALF_CENTER, s_current, s_current - _Q)
         for epoch in range(key.epoch, c, -1):
-            s_c = _derive_previous_secret(s_c, key.issued_tokens[epoch - 1])
-        current = _build_record(c, _deterministic_body(s_c, uid, x))
+            s_c = _derive_previous_centred(s_c, key.issued_tokens[epoch - 1])
+        a_cur, b_cur = _deterministic_arrays_from_m(s_c, _message_digest(uid, x))
         for epoch in range(c, key.epoch):
-            current = self.apply(key.issued_tokens[epoch], current)
+            a_cur, b_cur = _apply_token_arrays(a_cur, b_cur, key.issued_tokens[epoch])
+        current = _build_record(c, _pack_canonical(a_cur) + _pack_canonical(b_cur))
         return hmac.compare_digest(current, record)
