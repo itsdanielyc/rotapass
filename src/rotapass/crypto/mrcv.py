@@ -135,7 +135,7 @@ import numpy as np
 
 from .scheme import X_LEN, SchemeInfo
 
-__all__ = ["MRCVKey", "ModuleRCV"]
+__all__ = ["MRCVKey", "ModuleRCV", "validate_token_chain"]
 
 _N = 256  # ring degree
 _Q = 8380417  # ML-DSA prime
@@ -950,6 +950,36 @@ class MRCVKey:
     def secret(self) -> np.ndarray:
         """The epoch secret as a fresh (k, 256) int64 array in [0, q)."""
         return _unpack_values(bytes(self.s), _SECRET_COEFFS).reshape(_K, _N)
+
+
+def validate_token_chain(epoch: int, s: bytes, tokens: tuple[bytes, ...]) -> None:
+    """Verify every token links the secret pair it claims to link.
+
+    ``resume`` only checks token parsing/headers, so a token from a
+    different chain would load.  Walk backwards from the current
+    secret: deriving each previous secret from the current one and
+    its token fails (or yields a secret the token does not link) for
+    a foreign token.  Cost is linear in the epoch and paid only at
+    load/startup (measured ~0.2 s for 50 epochs); a state with zero
+    tokens is trivially consistent.
+
+    Raises :class:`ValueError` if the chain is inconsistent (or a
+    token/secret cannot even be unpacked for the walk).
+    """
+    if not tokens:
+        return
+    s_new = MRCVKey(epoch=epoch, s=bytes(s), issued_tokens=tuple(tokens)).secret
+    try:
+        for idx in range(epoch - 1, -1, -1):
+            token = tokens[idx]
+            s_old = _derive_previous_secret(s_new, token)
+            if not _token_links(token, s_old, s_new):
+                raise ValueError("token chain is inconsistent")
+            s_new = s_old
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError("token chain is inconsistent") from exc
 
 
 class ModuleRCV:

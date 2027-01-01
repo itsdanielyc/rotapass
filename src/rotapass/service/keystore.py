@@ -50,7 +50,7 @@ from typing import Any
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from ..crypto.mrcv import ModuleRCV, MRCVKey, _derive_previous_secret, _token_links
+from ..crypto.mrcv import ModuleRCV, MRCVKey, validate_token_chain
 from . import audit
 from .errors import KeystoreError
 from .master_key import (
@@ -321,7 +321,10 @@ class Keystore:
             scheme = ModuleRCV.resume(epoch, bytes(s), tuple(tokens))
         except ValueError as exc:
             raise KeystoreError(f"invalid persisted ModuleRCV state: {exc}") from exc
-        self._validate_token_chain(epoch, bytes(s), tuple(bytes(t) for t in tokens))
+        try:
+            validate_token_chain(epoch, bytes(s), tuple(bytes(t) for t in tokens))
+        except ValueError as exc:
+            raise KeystoreError("state file token chain is inconsistent") from exc
         self._path = Path(path)
         self._master = bytes(master_key)
         self._scheme = scheme
@@ -346,33 +349,6 @@ class Keystore:
         self._clock: Callable[[], float] = time.monotonic
         self._last_hash_check = 0.0
         self._logged_replica_error: str | None = None
-
-    @staticmethod
-    def _validate_token_chain(epoch: int, s: bytes, tokens: tuple[bytes, ...]) -> None:
-        """Verify every token links the secret pair it claims to link.
-
-        ``resume`` only checks token parsing/headers, so a token from a
-        different chain would load.  Walk backwards from the current
-        secret: deriving each previous secret from the current one and
-        its token fails (or yields a secret the token does not link) for
-        a foreign token.  Cost is linear in the epoch and paid only at
-        load/startup (measured ~0.2 s for 50 epochs); a state with zero
-        tokens is trivially consistent.
-        """
-        if not tokens:
-            return
-        s_new = MRCVKey(epoch=epoch, s=bytes(s), issued_tokens=tuple(tokens)).secret
-        try:
-            for idx in range(epoch - 1, -1, -1):
-                token = tokens[idx]
-                s_old = _derive_previous_secret(s_new, token)
-                if not _token_links(token, s_old, s_new):
-                    raise KeystoreError("state file token chain is inconsistent")
-                s_new = s_old
-        except KeystoreError:
-            raise
-        except Exception as exc:
-            raise KeystoreError("state file token chain is inconsistent") from exc
 
     # -- construction ------------------------------------------------------
 
