@@ -54,7 +54,7 @@ def main() -> None:
     epoch = health["epoch"]
 
     record = call(base, "/v1/register", api, {"user": "smoke-user", "password": "pw-1"})["record"]
-    check(record.startswith("rpv1."), "register returns a record")
+    check(record.startswith("rpv2."), "register returns a record")
     check(
         call(base, "/v1/verify", api, {"user": "smoke-user", "password": "pw-1", "record": record})
         == {"ok": True},

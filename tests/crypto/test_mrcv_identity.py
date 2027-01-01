@@ -28,6 +28,8 @@ from rotapass.crypto.mrcv import (
     _L,
     _N,
     _Q,
+    _T_A,
+    _T_B,
     ModuleRCV,
     MRCVKey,
     _apply_body,
@@ -43,8 +45,9 @@ _X_LEN = 32
 _FO_DOMAIN = b"rpv-mrcv-fo"
 _SECRET_COEFFS = _K * _N
 _SECRET_BYTES = _SECRET_COEFFS * 3
-_BODY_COEFFS = (_K + 1) * _N
-_RECORD_SIZE = 9 + _BODY_COEFFS * 3
+_A_BYTES = (_K * _N * _T_A + 7) // 8
+_B_BYTES = (_N * _T_B + 7) // 8
+_RECORD_SIZE = 9 + _A_BYTES + _B_BYTES
 _TOKEN_BETAS = _K * _L * _N
 _TOKEN_SIZE = 1 + 8 + 32 + _TOKEN_BETAS * 3
 
@@ -64,6 +67,36 @@ def _ref_pack_values(arr: np.ndarray) -> bytes:
 def _ref_unpack_values(data: bytes, count: int) -> np.ndarray:
     a = np.frombuffer(bytes(data), dtype=np.uint8).reshape(-1, 3).astype(np.int64)
     return a[:, 0] | (a[:, 1] << 8) | (a[:, 2] << 16)
+
+
+def _ref_compress(arr: np.ndarray, t: int) -> np.ndarray:
+    v = np.asarray(arr, dtype=np.int64) % _Q
+    return (((v << (t + 1)) + _Q) // (2 * _Q)) % (1 << t)
+
+
+def _ref_decompress(y: np.ndarray, t: int) -> np.ndarray:
+    return (_Q * np.asarray(y, dtype=np.int64) + (1 << (t - 1))) >> t
+
+
+def _ref_pack_bits(vals: np.ndarray, t: int) -> bytes:
+    v = np.asarray(vals, dtype=np.int64).reshape(-1)
+    shifts = np.arange(t - 1, -1, -1, dtype=np.int64)
+    bits = ((v[:, None] >> shifts) & 1).astype(np.uint8)
+    return np.packbits(bits.reshape(-1)).tobytes()
+
+
+def _ref_unpack_bits(data: bytes, count: int, t: int):
+    if len(data) != (count * t + 7) // 8:
+        return None
+    bits = np.unpackbits(np.frombuffer(bytes(data), dtype=np.uint8))
+    if bits.size < count * t or bool(np.any(bits[count * t :])):
+        return None
+    weights = 1 << np.arange(t - 1, -1, -1, dtype=np.int64)
+    return bits[: count * t].reshape(count, t).astype(np.int64) @ weights
+
+
+def _ref_pack_record_body(a: np.ndarray, b: np.ndarray) -> bytes:
+    return _ref_pack_bits(_ref_compress(a, _T_A), _T_A) + _ref_pack_bits(_ref_compress(b, _T_B), _T_B)
 
 
 def _ref_poly_mul(a: np.ndarray, b: np.ndarray) -> np.ndarray:
@@ -160,7 +193,7 @@ def _ref_parse_token(token):
     if not isinstance(token, (bytes, bytearray, memoryview)):
         return None
     tok = bytes(token)
-    if len(tok) != _TOKEN_SIZE or tok[0] != 1:
+    if len(tok) != _TOKEN_SIZE or tok[0] != 2:
         return None
     betas_flat = _ref_unpack_values(tok[41:], _TOKEN_BETAS)
     if int(betas_flat.max()) >= _Q:
@@ -172,7 +205,7 @@ def _ref_token_header_ok(token, expected_epoch: int) -> bool:
     if not isinstance(token, (bytes, bytearray, memoryview)):
         return False
     tok = bytes(token)
-    if len(tok) != _TOKEN_SIZE or tok[0] != 1:
+    if len(tok) != _TOKEN_SIZE or tok[0] != 2:
         return False
     return int.from_bytes(tok[1:9], "big") == expected_epoch
 
@@ -181,12 +214,17 @@ def _ref_parse_record(record):
     if not isinstance(record, (bytes, bytearray, memoryview)):
         return None
     rec = bytes(record)
-    if len(rec) != _RECORD_SIZE or rec[0] != 1:
+    if len(rec) != _RECORD_SIZE or rec[0] != 2:
         return None
-    vals = _ref_unpack_values(rec[9:], _BODY_COEFFS)
-    if int(vals.max()) >= _Q:
+    a_vals = _ref_unpack_bits(rec[9 : 9 + _A_BYTES], _K * _N, _T_A)
+    b_vals = _ref_unpack_bits(rec[9 + _A_BYTES :], _N, _T_B)
+    if a_vals is None or b_vals is None:
         return None
-    return int.from_bytes(rec[1:9], "big"), vals[: _K * _N].reshape(_K, _N), vals[_K * _N :]
+    return (
+        int.from_bytes(rec[1:9], "big"),
+        _ref_decompress(a_vals, _T_A).reshape(_K, _N),
+        _ref_decompress(b_vals, _T_B),
+    )
 
 
 def _ref_history_ok(key) -> bool:
@@ -222,7 +260,7 @@ def _ref_make_token(s_old, s_new, new_epoch: int) -> bytes:
             betas[i, j] = (
                 _ref_inner(alpha, s_new) + _ref_error_poly(err_seed, i, j) + ((_BASE**j) * s_old[i])
             ) % _Q
-    return bytes([1]) + int(new_epoch).to_bytes(8, "big") + bytes(sigma) + _ref_pack_values(betas)
+    return bytes([2]) + int(new_epoch).to_bytes(8, "big") + bytes(sigma) + _ref_pack_values(betas)
 
 
 def _ref_token_links(token, s_old, s_new) -> bool:
@@ -342,7 +380,7 @@ class _RefModuleRCV:
         if len(x) != _X_LEN:
             raise ValueError(f"x must be {_X_LEN} bytes (Argon2id output)")
         a, b = _ref_deterministic_arrays(key.secret, _ref_message_digest(uid, x))
-        return bytes([1]) + int(key.epoch).to_bytes(8, "big") + _ref_pack_values(a) + _ref_pack_values(b)
+        return bytes([2]) + int(key.epoch).to_bytes(8, "big") + _ref_pack_record_body(a, b)
 
     def verify(self, key, uid, x, record) -> bool:
         try:
@@ -358,7 +396,7 @@ class _RefModuleRCV:
         if len(x) != _X_LEN:
             return False
         record = _bytes_like(record, "record")
-        if len(record) != _RECORD_SIZE or record[0] != 1:
+        if len(record) != _RECORD_SIZE or record[0] != 2:
             return False
         c = int.from_bytes(record[1:9], "big")
         if c > key.epoch:
@@ -367,7 +405,7 @@ class _RefModuleRCV:
         for epoch in range(key.epoch, c, -1):
             s_c = _ref_derive_previous_secret(s_c, key.issued_tokens[epoch - 1])
         a, b = _ref_deterministic_arrays(s_c, _ref_message_digest(uid, x))
-        current = bytes([1]) + int(c).to_bytes(8, "big") + _ref_pack_values(a) + _ref_pack_values(b)
+        current = bytes([2]) + int(c).to_bytes(8, "big") + _ref_pack_record_body(a, b)
         for epoch in range(c, key.epoch):
             current = self.apply(key.issued_tokens[epoch], current)
         return hmac.compare_digest(current, record)
@@ -397,7 +435,7 @@ class _RefModuleRCV:
         c, a, b = parsed
         _epoch, sigma, betas = parsed_token
         a_new, b_new = _ref_apply_body(a, b, sigma, betas)
-        return bytes([1]) + int(c).to_bytes(8, "big") + _ref_pack_values(a_new) + _ref_pack_values(b_new)
+        return bytes([2]) + int(c).to_bytes(8, "big") + _ref_pack_record_body(a_new, b_new)
 
     def refresh(self, key, uid, x, record):
         if not self.verify(key, uid, x, record):
@@ -427,15 +465,13 @@ class _RefModuleRCV:
         for epoch in range(key.epoch, c, -1):
             s_c = _ref_derive_previous_secret(s_c, key.issued_tokens[epoch - 1])
         a_cur, b_cur = _ref_deterministic_arrays(s_c, m_prime)
-        current = bytes([1]) + int(c).to_bytes(8, "big") + _ref_pack_values(a_cur) + _ref_pack_values(b_cur)
+        current = bytes([2]) + int(c).to_bytes(8, "big") + _ref_pack_record_body(a_cur, b_cur)
         for epoch in range(c, key.epoch):
             current = self.apply(key.issued_tokens[epoch], current)
         if not hmac.compare_digest(current, record):
             return None
         a_cur, b_cur = _ref_deterministic_arrays(key.secret, m_prime)
-        return (
-            bytes([1]) + int(key.epoch).to_bytes(8, "big") + _ref_pack_values(a_cur) + _ref_pack_values(b_cur)
-        )
+        return bytes([2]) + int(key.epoch).to_bytes(8, "big") + _ref_pack_record_body(a_cur, b_cur)
 
     def decrypt_bits(self, key, record) -> bytes:
         if not isinstance(key, MRCVKey):

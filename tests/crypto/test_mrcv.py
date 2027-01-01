@@ -8,23 +8,30 @@ import os
 import numpy as np
 import pytest
 
+import rotapass.crypto.mrcv as mrcv
 from rotapass.crypto.mrcv import (
     _BASE,
     _K,
     _L,
     _Q,
+    _T_A,
+    _T_B,
     ModuleRCV,
     MRCVKey,
     _alpha_array,
     _cbd_from_seed,
     _centred,
+    _compress,
+    _decompress,
     _derive_previous_secret,
     _error_poly,
     _history_ok,
     _inner,
+    _pack_bits,
     _parse_record,
     _parse_token,
     _uniform_mod_q,
+    _unpack_bits,
 )
 
 _HEADER_LEN = 9  # version byte || creation epoch (8 bytes BE)
@@ -266,21 +273,135 @@ def test_parse_rejects_noncanonical_coefficients():
     token = scheme.tokens(k0, k1, [b""])[0]
     x = _x()
     record = scheme.protect(k0, b"alice", x)
+    # Token betas are still 3-byte canonical values: a beta == q is rejected.
     q_bytes = _Q.to_bytes(3, "little")
-    bad_record = bytearray(record)
-    bad_record[_HEADER_LEN : _HEADER_LEN + 3] = q_bytes  # first body coeff == q
-    assert _parse_record(bytes(bad_record)) is None
-    assert not scheme.verify(k0, b"alice", x, bytes(bad_record))
-    with pytest.raises(ValueError):
-        scheme.apply(token, bytes(bad_record))
     bad_token = bytearray(token)
     bad_token[41:44] = q_bytes  # first beta coefficient == q
     assert _parse_token(bytes(bad_token)) is None
     with pytest.raises(ValueError):
         scheme.apply(bytes(bad_token), record)
-    # Honest encodings still parse.
+    # Honest encodings still parse, at version 2.
+    assert record[0] == 2 and token[0] == 2
     assert _parse_record(record) is not None
     assert _parse_token(token) is not None
+    # Version-1 records/tokens are rejected as unparsable, like garbage.
+    v1_record = bytearray(record)
+    v1_record[0] = 1
+    assert _parse_record(bytes(v1_record)) is None
+    assert not scheme.verify(k0, b"alice", x, bytes(v1_record))
+    with pytest.raises(ValueError):
+        scheme.apply(token, bytes(v1_record))
+    v1_token = bytearray(token)
+    v1_token[0] = 1
+    assert _parse_token(bytes(v1_token)) is None
+    with pytest.raises(ValueError):
+        scheme.apply(bytes(v1_token), record)
+
+
+def test_compression_round_trip_bounds_and_bit_packing():
+    rng = np.random.default_rng(20270101)
+    for t in (4, 7, 10, 11, 12, 14):
+        vals = rng.integers(0, _Q, size=100_000).astype(np.int64)
+        packed_vals = _compress(vals, t)
+        assert int(packed_vals.min()) >= 0 and int(packed_vals.max()) < (1 << t)
+        # Kyber compression error is at most q / 2^(t+1) (plus < 1).
+        restored = _decompress(packed_vals, t)
+        err = restored.astype(np.int64) - vals
+        err = np.where(err > _Q // 2, err - _Q, np.where(err < -(_Q // 2), err + _Q, err))
+        assert int(np.abs(err).max()) <= _Q // (1 << (t + 1)) + 1
+        # Compress is idempotent on decompressed values, for every y.
+        every_y = np.arange(1 << t, dtype=np.int64)
+        assert np.array_equal(_compress(_decompress(every_y, t), t), every_y)
+    # Bit packing round-trips, including counts whose total bit length
+    # is not a multiple of 8 (so the final byte has padding bits).
+    for t, count in ((11, 1280), (7, 256), (11, 3), (7, 5), (4, 1), (12, 7)):
+        vals = rng.integers(0, 1 << t, size=count).astype(np.int64)
+        data = _pack_bits(vals, t)
+        assert len(data) == (count * t + 7) // 8
+        assert np.array_equal(_unpack_bits(data, count, t), vals)
+
+
+def test_canonical_encoding_rejection():
+    # Nonzero padding bits, and wrong lengths, are rejected.  (The
+    # record's own sections have no padding bits -- 1280*11 and 256*7
+    # are multiples of 8 -- so this is exercised on the packing helper
+    # with counts that do pad, which is the same strict code path.)
+    vals = np.array([1, 2, 3], dtype=np.int64)  # 3 * 11 = 33 bits in 5 bytes
+    data = bytearray(_pack_bits(vals, 11))
+    assert _unpack_bits(bytes(data), 3, 11) is not None
+    data[-1] |= 1  # lowest bit of the final byte is a padding bit
+    assert _unpack_bits(bytes(data), 3, 11) is None
+    packed = _pack_bits(vals, 11)
+    assert _unpack_bits(packed[:-1], 3, 11) is None
+    assert _unpack_bits(packed + b"\x00", 3, 11) is None
+    # Every byte string of the right length decodes to values < 2^t.
+    raw = b"\xab" * 1760
+    decoded = _unpack_bits(raw, 1280, 11)
+    assert decoded is not None and int(decoded.max()) < (1 << 11)
+
+
+def test_backward_derivation_with_version2_token():
+    scheme = ModuleRCV()
+    k0, k1, k2 = scheme.keygen(), scheme.keygen(), scheme.keygen()
+    token = scheme.tokens(k1, k2, [b""])[0]
+    assert token[0] == 2
+    assert np.array_equal(_derive_previous_secret(k2.secret, token), k1.secret)
+    assert np.array_equal(
+        _derive_previous_secret(_derive_previous_secret(k2.secret, token), k1.issued_tokens[0]),
+        k0.secret,
+    )
+    v1_token = bytearray(token)
+    v1_token[0] = 1
+    with pytest.raises(ValueError):
+        _derive_previous_secret(k2.secret, bytes(v1_token))
+
+
+def test_rekey_succeeds_up_to_documented_age_limit():
+    # The documented limit is 16 applies since creation/last rekey
+    # (see docs/keyholder.md); rekey -- which decrypts -- must succeed
+    # at every age up to and including it, with real rotations.
+    scheme = ModuleRCV()
+    keys = [scheme.keygen()]
+    x = _x()
+    record = scheme.protect(keys[0], b"alice", x)
+    expected = _expected_message(b"alice", x)
+    for age in range(1, 17):
+        keys.append(scheme.keygen())
+        record = _rotate_one(scheme, keys[-2], keys[-1], record)
+        assert scheme.decrypt_bits(keys[-1], record) == expected, age
+        rekeyed = scheme.rekey(keys[-1], record)
+        assert rekeyed is not None, age
+        assert _creation_epoch(rekeyed) == age
+        assert scheme.verify(keys[-1], b"alice", x, rekeyed), age
+
+
+def test_tampered_compressed_records_fail_verify_and_rekey():
+    scheme = ModuleRCV()
+    keys = [scheme.keygen() for _ in range(3)]
+    x = _x()
+    record = scheme.protect(keys[0], b"alice", x)
+    record = _rotate_one(scheme, keys[0], keys[1], record)
+    record = _rotate_one(scheme, keys[1], keys[2], record)
+    assert len(record) == 9 + 160 * _T_A + 32 * _T_B
+    assert scheme.verify(keys[2], b"alice", x, record)
+    # Header epoch, first/middle a byte, and b-section bytes.
+    for pos in (1, 9, 1000, 9 + 160 * _T_A, len(record) - 1):
+        for flip in (1, 0xFF):
+            bad = bytearray(record)
+            bad[pos] ^= flip
+            assert not scheme.verify(keys[2], b"alice", x, bytes(bad)), (pos, flip)
+            assert scheme.rekey(keys[2], bytes(bad)) is None, (pos, flip)
+    # A tampered compressed record still applies as some (wrong)
+    # public record, but the result does not verify under the new key.
+    scheme4 = ModuleRCV()
+    keys4 = [scheme4.keygen() for _ in range(3)]
+    rec4 = scheme4.protect(keys4[1], b"alice", x)
+    bad4 = bytearray(rec4)
+    bad4[-1] ^= 1
+    honest_moved = scheme4.apply(keys4[2].issued_tokens[1], rec4)
+    moved = scheme4.apply(keys4[2].issued_tokens[1], bytes(bad4))
+    assert moved != honest_moved
+    assert not scheme4.verify(keys4[2], b"alice", x, moved)
 
 
 def test_history_ok_validates_token_headers_without_unpacking_betas():
@@ -387,3 +508,33 @@ def test_mrcv_resume_continues_chain():
         ModuleRCV.resume(0, b"short", ())
     with pytest.raises(ValueError):
         ModuleRCV.resume(-1, k1.s, ())
+
+
+def test_record_format_v2_sizes_and_compression_pinned():
+    # The shipped parameters were chosen by scripts/noise_budget.py; a
+    # change must be deliberate and re-measured, so pin them here.
+    assert (mrcv._T_A, mrcv._T_B) == (11, 7)
+    assert mrcv._RECORD_SIZE == 1993
+    # Decompress has exactly one tie per width (q/2 = 4190208.5); it
+    # rounds half up, and that value compresses back to the same code.
+    for t, tie in ((11, 1024), (7, 64)):
+        y = np.array([tie], dtype=np.int64)
+        assert int(mrcv._decompress(y, t)[0]) == 4190209
+        assert int(mrcv._compress(mrcv._decompress(y, t), t)[0]) == tie
+
+
+def test_noise_budget_failure_estimate_is_two_sided():
+    import importlib.util
+    import math
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[2] / "scripts" / "noise_budget.py"
+    spec = importlib.util.spec_from_file_location("noise_budget", path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    sigma = 191_856.0
+    z = (mrcv._Q / 4) / sigma
+    expected = math.log2(512 * 0.5 * math.erfc(z / math.sqrt(2)))
+    assert math.isclose(mod._log2_failure(sigma), expected, rel_tol=1e-12)
+    assert mod._log2_failure(sigma) < -64

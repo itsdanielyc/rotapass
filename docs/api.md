@@ -46,20 +46,20 @@ records created below it are rejected.
 {"user": "alice", "password": "correct horse battery staple"}
 ```
 
-`200 {"record": "rpv1.…"}`
+`200 {"record": "rpv2.…"}`
 Store `record` as the user's credential string. Treat it as opaque;
-length is about 6.2 KB stored (4.6 KB raw).
+length is about 2.7 KB (2,705 characters).
 
 ### `POST /v1/verify`
 
 ```json
-{"user": "alice", "password": "…", "record": "rpv1.…"}
+{"user": "alice", "password": "…", "record": "rpv2.…"}
 ```
 
 `record` may be `null` (unknown user). Responses:
 
 - `200 {"ok": true}` — password correct, record already current.
-- `200 {"ok": true, "record": "rpv1.…"}`
+- `200 {"ok": true, "record": "rpv2.…"}`
   — password correct, and the record was refreshed (its creation epoch
   is older than the current key epoch, or its Argon2 parameters differ
   from the configured ones). **Store the new record**, replacing the
@@ -86,7 +86,7 @@ atomically, then responds
 ### `POST /v1/apply`
 
 ```json
-{"records": ["rpv1.…", "rpv1.…"]}
+{"records": ["rpv2.…", "rpv2.…"]}
 ```
 
 `200 {"records": […], "failed": [<indices>]}` — each record brought to
@@ -105,7 +105,7 @@ recreating records at the current epoch.
 ### `POST /v1/rekey`
 
 ```json
-{"records": ["rpv1.…", "rpv1.…"]}
+{"records": ["rpv2.…", "rpv2.…"]}
 ```
 
 `200 {"records": […], "failed": [<indices>]}` — each record is brought
@@ -122,7 +122,10 @@ simply fail verification later. At most 1000 records per call, each
 entry a string of at most 64 KiB (anything else is a `400` for the
 whole request). Run this over
 every stored record after a rotation, before `/v1/retire` — see
-`docs/keyholder.md` ("Rotating keys").
+`docs/keyholder.md` ("Rotating keys"). Rekey is reliable for records
+carried through at most 16 rotations since they were created, rekeyed
+or refreshed; an older record may land in `failed` (its user can still
+log in, and the login refreshes it).
 
 ### `POST /v1/retire` (admin token)
 
@@ -158,14 +161,14 @@ curl -s -X POST $BASE/v1/register \
 
 curl -s -X POST $BASE/v1/verify \
   -H "Authorization: Bearer $API" -H 'Content-Type: application/json' \
-  -d '{"user":"alice","password":"correct horse battery staple","record":"rpv1.…"}'
+  -d '{"user":"alice","password":"correct horse battery staple","record":"rpv2.…"}'
 
 # Rotate (admin), then apply to a batch of stored records
 curl -s -X POST $BASE/v1/rotate \
   -H "Authorization: Bearer $ADMIN" -H 'Content-Type: application/json' -d '{}'
 curl -s -X POST $BASE/v1/apply \
   -H "Authorization: Bearer $API" -H 'Content-Type: application/json' \
-  -d '{"records":["rpv1.…"]}'
+  -d '{"records":["rpv2.…"]}'
 ```
 
 ## Client snippets
