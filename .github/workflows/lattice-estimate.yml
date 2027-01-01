@@ -24,10 +24,13 @@ jobs:
     steps:
       - name: Install git (actions/checkout needs it in this container)
         run: command -v git >/dev/null || { apt-get update && apt-get install -y git; }
-      - uses: actions/checkout@v4
-      - name: Check out lattice-estimator at pinned commit
-        uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          persist-credentials: false
+      - name: Check out lattice-estimator at pinned commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
           repository: malb/lattice-estimator
           ref: 6876cd014402e136663b93143283fae37c455ff7
           path: lattice-estimator
