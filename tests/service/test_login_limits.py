@@ -972,3 +972,25 @@ def test_pair_eviction_scans_only_a_few_entries():
         limiter.record_success(_begin(limiter, b"alice", f"n{i}".encode()))
     assert len(limiter._pairs) <= 1000
     assert CountingDict.yielded <= 50 * 16
+
+
+@pytest.mark.parametrize("settle_x", ["refund", "success"])
+def test_attempt_begun_before_trust_cannot_free_a_bypass_slot(settle_x):
+    # X and Y start before the pair is trusted; Y's success creates trust.
+    # X settling later must not free the bypass slot B holds.
+    limiter = _bare_limiter(2)
+    x = _begin(limiter, b"alice", b"mine")
+    y = _begin(limiter, b"alice", b"mine")
+    limiter.record_success(y)  # pair trusted; tokens = F - 1 (X in flight)
+    _begin(limiter, b"alice", b"attacker")  # takes the last token
+    b = _begin(limiter, b"alice", b"mine")  # the one bypass
+    assert b.bypass
+    if settle_x == "refund":
+        x.refund()  # token back to the bucket
+        _begin(limiter, b"alice", b"attacker")  # takes it again
+    else:
+        limiter.record_success(x)
+        while not isinstance(limiter.begin_verify(b"alice", b"attacker"), int):
+            pass
+    second = limiter.begin_verify(b"alice", b"mine")
+    assert isinstance(second, int), "a second concurrent bypass from the same pair"

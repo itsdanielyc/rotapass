@@ -25,11 +25,10 @@ reserved user token) only if its (user, client) pair is *trusted* -- it
 has had a successful login in this process and no failure since.  Using
 the bypass marks the pair in-flight, so a second concurrent attempt
 from the same pair cannot also bypass: success restores the trust,
-failure removes it, and a refund restores it.  A bypass attempt also
-counts as in-flight on the user bucket for refill purposes, so a success
-landing while it is in flight is charged for it and its later failure
-still costs one token from the refilled bucket.  Inventing fresh client
-strings therefore buys an attacker nothing.
+failure removes it, and a refund restores it.  A bypass spends only the
+pair's trust, never a user token, so between two successes an attacker
+gets at most F wrong guesses plus one per trusted pair.  Inventing fresh
+client strings therefore buys an attacker nothing.
 
 Keys are HMAC-SHA256 digests under a random per-process key, so neither
 user ids nor client strings are retained.  Each table is bounded.  A
@@ -309,7 +308,7 @@ class LoginLimiter:
             if pair is not None:
                 pair.inflight += 1
                 self._pairs.move_to_end(pair_key)
-            return VerifyAttempt(self, user_key, pair_key, reserved, client_key, bypass)
+            return VerifyAttempt(self, user_key, pair_key, reserved, client_key, bypass, pair)
 
     def begin_register(self, client: bytes | None) -> int | None:
         """Gate a register attempt: spend one client token if allowed."""
@@ -378,17 +377,20 @@ class LoginLimiter:
         if not attempt.pair_key:
             return
         pair = self._pairs.get(attempt.pair_key)
+        counted = pair is not None and pair is attempt.pair_ref
         if failure:
             if pair is None:
                 return
-            pair.inflight = max(0, pair.inflight - 1)
+            if counted:
+                pair.inflight = max(0, pair.inflight - 1)
             pair.trusted = False
             self._store_pair(attempt.pair_key, pair)
         elif success:
             if pair is None:
                 pair = _Pair(True)
             else:
-                pair.inflight = max(0, pair.inflight - 1)
+                if counted:
+                    pair.inflight = max(0, pair.inflight - 1)
                 pair.trusted = True
             self._store_pair(attempt.pair_key, pair)
         elif refund:
@@ -397,7 +399,8 @@ class LoginLimiter:
                 if attempt.bypass:
                     self._store_pair(attempt.pair_key, _Pair(True))
                 return
-            pair.inflight = max(0, pair.inflight - 1)
+            if counted:
+                pair.inflight = max(0, pair.inflight - 1)
             # Trust is unchanged: refunding a bypass makes the pair usable
             # again (inflight back to zero), it does not re-trust a pair
             # that a concurrent failure made untrusted.
@@ -451,6 +454,11 @@ class VerifyAttempt:
     reserved: bool
     client_key: bytes = b""
     bypass: bool = False
+    # The pair entry this attempt counted itself in (None if the pair had
+    # no entry at begin).  Settlement decrements only that same object, so
+    # an attempt begun before the pair existed, or whose pair was evicted
+    # and recreated, cannot free another attempt's single-flight slot.
+    pair_ref: _Pair | None = None
     _settled: bool = False
 
     def refund(self) -> None:
