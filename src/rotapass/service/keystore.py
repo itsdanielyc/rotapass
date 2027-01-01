@@ -18,7 +18,10 @@ immutable :class:`KeystoreSnapshot` swapped by a single assignment, so
 readers always see a consistent (epoch, tokens, floor, key) tuple even
 during rotation.  ``serve`` and the offline mutating commands hold an
 interprocess lock on ``<state>.lock`` (see :class:`StateFileLock`) so
-two processes cannot write the same state file.
+two processes cannot write the same state file.  A ``serve --replica``
+process instead takes no lock and writes nothing: it stats the state
+file per request and reloads it when the primary has changed it (see
+:meth:`Keystore.refresh_from_disk`).
 
 Writes are atomic: write a temp file in the same directory, fsync,
 ``os.replace``, fsync the directory where the platform allows it.
@@ -353,6 +356,17 @@ def load_new_master_key_from_env(
     )
 
 
+def _state_fingerprint(path: Path) -> tuple[int, int, int] | None:
+    """``(st_mtime_ns, st_size, st_ino)`` for ``path``, or None if it cannot
+    be stat'ed.  One ``os.stat``; ``st_ino`` may be 0 on some Windows
+    filesystems, so size+mtime carry the check there."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size, int(getattr(st, "st_ino", 0) or 0))
+
+
 def _b64(raw: bytes) -> str:
     return base64.b64encode(raw).decode("ascii")
 
@@ -466,6 +480,16 @@ class Keystore:
         key = MRCVKey(epoch=epoch, s=bytes(s), issued_tokens=tuple(bytes(t) for t in tokens))
         self._snapshot = KeystoreSnapshot(key=key, min_creation_epoch=min_creation_epoch)
         self._lock = threading.Lock()
+        # Read-only replica mode (see enable_replica): this process never
+        # holds the state lock and never writes; refresh_from_disk()
+        # reloads the file the primary maintains.  _file_fingerprint is
+        # the stat tuple of the last successfully loaded state file.
+        self._replica = False
+        self._replica_lock = threading.Lock()
+        self._file_fingerprint: tuple[int, int, int] | None = None
+        self._failed_fingerprint: tuple[int, int, int] | None = None
+        self._replica_error: str | None = None
+        self._logged_replica_error: str | None = None
 
     @staticmethod
     def _validate_token_chain(epoch: int, s: bytes, tokens: tuple[bytes, ...]) -> None:
@@ -663,6 +687,104 @@ class Keystore:
     def log_path(self) -> Path:
         return audit.log_path_for(self._path)
 
+    # -- read-only replica mode ---------------------------------------------
+    #
+    # A replica shares the state file with the one primary process (which
+    # holds the state lock and performs every write) but takes no lock and
+    # writes nothing.  enable_replica() records the stat fingerprint of
+    # the file just loaded; refresh_from_disk() -- called once per request
+    # by the app -- stats the file again (the only stat of the check) and,
+    # if it changed, reloads it and swaps the snapshot/log head in under
+    # _lock.  A reload that fails, or that would move epoch/floor
+    # backwards, keeps the last good snapshot and records a short error
+    # for /v1/health ("state": "stale"); the exact failed fingerprint is
+    # remembered so a corrupt file is not re-decrypted on every request
+    # until it changes again.
+
+    @property
+    def is_replica(self) -> bool:
+        return self._replica
+
+    @property
+    def replica_error(self) -> str | None:
+        """Short reason the last replica reload failed, or None if current."""
+        return self._replica_error
+
+    def enable_replica(self) -> None:
+        """Mark this keystore a read-only replica of its state file."""
+        self._replica = True
+        self._file_fingerprint = _state_fingerprint(self._path)
+        self._failed_fingerprint = None
+        self._replica_error = None
+        self._logged_replica_error = None
+
+    def _note_replica_error(self, reason: str, fingerprint: tuple[int, int, int] | None) -> None:
+        reason = " ".join(reason.split())[:200] or "state file reload failed"
+        self._replica_error = reason
+        self._failed_fingerprint = fingerprint
+        if self._logged_replica_error != reason:
+            self._logged_replica_error = reason
+            logger.error("replica keeping last good state from %s: %s", self._path, reason)
+
+    def refresh_from_disk(self) -> None:
+        """Replica only, once per request: reload if the state file changed.
+
+        Never raises.  Only one caller reloads at a time (non-blocking
+        lock); concurrent callers keep using the current snapshot.
+        """
+        if not self._replica:
+            return
+        if not self._replica_lock.acquire(blocking=False):
+            return
+        try:
+            fingerprint = _state_fingerprint(self._path)
+            if fingerprint is not None and fingerprint == self._file_fingerprint:
+                self._replica_error = None
+                self._failed_fingerprint = None
+                self._logged_replica_error = None
+                return
+            if fingerprint is not None and fingerprint == self._failed_fingerprint:
+                return  # this exact file version already failed; stay stale
+            if fingerprint is None:
+                self._note_replica_error(f"cannot stat state file {self._path}", None)
+                return
+            try:
+                fresh = Keystore.load(self._path, self._master)
+            except Exception as exc:
+                reason = " ".join(str(exc).split())
+                self._note_replica_error(reason or "state file reload failed", fingerprint)
+                return
+            new_snap = fresh.snapshot()
+            current = self._snapshot
+            if new_snap.epoch < current.epoch:
+                self._note_replica_error(
+                    f"state file epoch went backwards ({new_snap.epoch} < {current.epoch}); refusing it",
+                    fingerprint,
+                )
+                return
+            if new_snap.min_creation_epoch < current.min_creation_epoch:
+                self._note_replica_error(
+                    "state file min_creation_epoch went backwards "
+                    f"({new_snap.min_creation_epoch} < {current.min_creation_epoch}); refusing it",
+                    fingerprint,
+                )
+                return
+            with self._lock:
+                self._snapshot = new_snap
+                self._scheme = fresh._scheme
+                self._log_seq = fresh._log_seq
+                self._log_mac = fresh._log_mac
+                self._log_cache = fresh._log_cache
+            self._file_fingerprint = fingerprint
+            self._failed_fingerprint = None
+            self._replica_error = None
+            self._logged_replica_error = None
+        except Exception as exc:  # a replica refresh must never fail a request
+            reason = " ".join(str(exc).split())
+            self._note_replica_error(reason or "state file reload failed", None)
+        finally:
+            self._replica_lock.release()
+
     @staticmethod
     def _prefix_end(data: bytes, seq: int) -> int | None:
         """Byte offset just after line ``seq`` in ``data`` (0 for seq 0)."""
@@ -820,6 +942,8 @@ class Keystore:
         """
         if via not in ("http", "cli"):
             raise KeystoreError("via must be 'http' or 'cli'")
+        if self._replica:
+            raise KeystoreError("read-only replica")
         with self._lock:
             old = self._snapshot
             new_key = self._scheme.keygen()
@@ -864,6 +988,8 @@ class Keystore:
         """
         if via not in ("http", "cli"):
             raise KeystoreError("via must be 'http' or 'cli'")
+        if self._replica:
+            raise KeystoreError("read-only replica")
         with self._lock:
             old = self._snapshot
             if type(before_epoch) is not int:

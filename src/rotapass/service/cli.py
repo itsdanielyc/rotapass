@@ -7,6 +7,7 @@ import base64
 import logging
 import os
 import sys
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
@@ -119,6 +120,14 @@ def main(argv: list[str] | None = None) -> int:
     p_serve.add_argument("--state", required=True, type=Path, help="state file path")
     p_serve.add_argument("--host", default="127.0.0.1")
     p_serve.add_argument("--port", default=8000, type=int)
+    p_serve.add_argument(
+        "--replica",
+        action="store_true",
+        help=(
+            "run as a read-only replica: take no state lock, refuse rotate/retire, "
+            "and reload the state file whenever the primary changes it"
+        ),
+    )
     p_serve.add_argument(
         "--argon2",
         choices=["owasp", "test"],
@@ -252,7 +261,12 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "serve":
             api_token, admin_token = _check_tokens()
             limit_kwargs = _serve_limit_kwargs(args)
-            with acquire_state_lock(args.state):
+            # A primary holds the state lock for its lifetime; a replica
+            # takes no lock (any number may run beside the primary) and
+            # reloads the file the primary writes.
+            with ExitStack() as stack:
+                if not args.replica:
+                    stack.enter_context(acquire_state_lock(args.state))
                 ks = _load_keystore(args.state)
                 params = OWASP_MIN if args.argon2 == "owasp" else TEST_ONLY
                 app = create_app(
@@ -264,12 +278,15 @@ def main(argv: list[str] | None = None) -> int:
                     login_refill_seconds=limit_kwargs["login_refill_seconds"],
                     client_attempts=limit_kwargs["client_attempts"],
                     client_refill_seconds=limit_kwargs["client_refill_seconds"],
+                    replica=args.replica,
                 )
                 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
                 import uvicorn
 
+                role = "replica" if args.replica else "primary"
                 print(
-                    f"rotapass serving on {args.host}:{args.port} (epoch {ks.epoch}, argon2={args.argon2})",
+                    f"rotapass serving on {args.host}:{args.port} "
+                    f"(epoch {ks.epoch}, role={role}, argon2={args.argon2})",
                     flush=True,
                 )
                 uvicorn.run(app, host=args.host, port=args.port, log_level="info")

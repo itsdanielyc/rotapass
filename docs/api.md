@@ -23,6 +23,7 @@ Compare failure is uniform: `401 {"error": "unauthorized"}`.
 | `400` | Malformed JSON, wrong types, or field out of range |
 | `401` | Missing or wrong bearer token |
 | `403` | API token presented to `/v1/rotate`, `/v1/retire` or `/v1/events` |
+| `409` | `POST /v1/rotate` or `/v1/retire` presented to a read-only replica (`serve --replica`): `{"error": "read-only replica"}` (after authentication) |
 | `413` | Body too large (1 MiB; 8 MiB for `/v1/apply` and `/v1/rekey`) |
 | `429` | Too many failed logins for this user, or too many attempts from this `client`; retry after `Retry-After` seconds. Treat it like `503`: the login is neither accepted nor refused; show the user a wait message. |
 | `503` | Too many concurrent Argon2 computations, or a key rotation/retire landed mid-request; retry after `Retry-After` (1 s). Treat it like a timeout: the login is neither accepted nor refused. |
@@ -41,9 +42,19 @@ wrong type or length is a `400`; omit it for no per-client limit.
 
 ### `GET /v1/health`
 
-No auth. `200 {"status": "ok", "epoch": <int>, "min_creation_epoch": <int>}`
+No auth. `200 {"status": "ok", "epoch": <int>, "min_creation_epoch": <int>, "role": "primary"}`
 — reveals nothing else. `min_creation_epoch` is the retirement floor:
 records created below it are rejected.
+
+On a read-only replica (`serve --replica`) the response also carries
+`"role": "replica"` and `"state": "current" | "stale"` — `current`
+when the replica has loaded the primary's latest state file, `stale`
+when its last reload failed (corrupt/unreadable file, wrong master
+key, or a state that would move epoch/floor backwards), with a short
+`"error"` reason; a stale replica keeps serving its last good snapshot
+and health stays `200`, so alert on `"state": "stale"` and let the load
+balancer decide. See [keyholder.md](keyholder.md) ("Running more than
+one copy").
 
 ### `POST /v1/register`
 
@@ -123,7 +134,10 @@ never succeeded cannot bypass the limit. See [keyholder.md](keyholder.md)
 
 Body `{}` or empty. Creates the next epoch, persists the new state
 atomically, then responds
-`200 {"epoch": <new epoch>, "token_bytes": 11561}`.
+`200 {"epoch": <new epoch>, "token_bytes": 11561}`. On a read-only
+replica (`serve --replica`) this answers
+`409 {"error": "read-only replica"}` (with the admin token; `401`/`403`
+still come first for missing/wrong tokens).
 
 ### `POST /v1/apply`
 
@@ -179,8 +193,10 @@ log in, and the login refreshes it).
 below `before_epoch` are rejected by `/v1/verify` and `/v1/rekey`.
 `before_epoch` must be an integer no greater than the current epoch
 and must never decrease the floor; violations are `400`. The API token
-gets `403`. Retiring before every stored record has been rekeyed locks
-those users out, so treat this as a separate, deliberate step. The
+gets `403`; on a read-only replica the admin token gets
+`409 {"error": "read-only replica"}`. Retiring before every stored
+record has been rekeyed locks those users out, so treat this as a
+separate, deliberate step. The
 offline equivalent is `rotapass retire --state … --before-epoch N`.
 
 ### `GET /v1/events` (admin token)
@@ -199,7 +215,9 @@ the epoch/floor current when it was written), and `via` is `http` or
 the master key and its last `seq`/`mac` match the state file (a
 long-lived service mac-checks only lines newer than its already-verified
 head), so a tampered or truncated log reports `false` rather than
-failing the request. Events contain no
+failing the request. This works on a read-only replica too (it reads
+and verifies the log the primary wrote; replicas never write it).
+Events contain no
 secrets, tokens or user data. The offline equivalent is
 `rotapass log --state … --verify`. See `docs/keyholder.md`
 ("Key-change log") for the exact `mac` construction.

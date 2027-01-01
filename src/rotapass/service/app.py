@@ -10,6 +10,10 @@ rotate/retire/events.  The
 tokens are distinct shared secrets held by the calling application; the
 service is meant to run on a loopback/private network, behind TLS if it
 is reachable over a network at all.
+
+``create_app(..., replica=True)`` runs a read-only replica: it shares
+the primary's state file, reloads it when the file changes, and refuses
+rotate/retire with 409.
 """
 
 from __future__ import annotations
@@ -29,6 +33,7 @@ from typing import Any, TypeVar
 
 from starlette.applications import Starlette
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.middleware import Middleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
@@ -360,6 +365,23 @@ def _endpoint(fn: _Handler) -> _Handler:
     return wrapper
 
 
+class _ReplicaRefreshMiddleware:
+    """Before each HTTP request, let a replica keystore reload the state
+    file if the primary changed it.  The check (one ``os.stat``, plus a
+    reload only when the file changed) runs in a thread, so concurrent
+    requests are not blocked behind a reload: they use the current
+    snapshot.  ``refresh_from_disk`` never raises."""
+
+    def __init__(self, app: Any, keystore: Keystore) -> None:
+        self._app = app
+        self._keystore = keystore
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope.get("type") == "http":
+            await asyncio.to_thread(self._keystore.refresh_from_disk)
+        await self._app(scope, receive, send)
+
+
 def create_app(
     keystore: Keystore,
     *,
@@ -373,6 +395,7 @@ def create_app(
     client_refill_seconds: float = 1,
     clock: Callable[[], float] = time.monotonic,
     limiter_max_entries: int = 100_000,
+    replica: bool = False,
 ) -> Starlette:
     for name, token in (("api token", api_token), ("admin token", admin_token)):
         if not isinstance(token, str) or len(token) < _MIN_TOKEN_CHARS:
@@ -392,6 +415,8 @@ def create_app(
         clock=clock,
         max_entries=limiter_max_entries,
     )
+    if replica:
+        keystore.enable_replica()
 
     def require_api(request: Request) -> None:
         if not _token_matches(_presented_token(request), api_token):
@@ -414,13 +439,20 @@ def create_app(
     @_endpoint
     async def health(request: Request) -> JSONResponse:
         snap = keystore.snapshot()
-        return JSONResponse(
-            {
-                "status": "ok",
-                "epoch": snap.epoch,
-                "min_creation_epoch": snap.min_creation_epoch,
-            }
-        )
+        body: dict[str, Any] = {
+            "status": "ok",
+            "epoch": snap.epoch,
+            "min_creation_epoch": snap.min_creation_epoch,
+            "role": "replica" if keystore.is_replica else "primary",
+        }
+        if keystore.is_replica:
+            # A stale replica still answers 200 (with its last good epoch)
+            # so load balancers can decide; operators should alert on it.
+            error = keystore.replica_error
+            body["state"] = "stale" if error else "current"
+            if error:
+                body["error"] = error
+        return JSONResponse(body)
 
     async def mint(
         uid: bytes, x: bytes, encode: Callable[[KeystoreSnapshot, bytes], str]
@@ -575,6 +607,8 @@ def create_app(
     @_endpoint
     async def rotate(request: Request) -> JSONResponse:
         require_admin(request)
+        if keystore.is_replica:
+            raise ApiError(409, "read-only replica")
         await _read_json_object(request, _BODY_LIMIT, allow_empty=True)
         try:
             new_key = await asyncio.to_thread(keystore.rotate, "http")
@@ -623,6 +657,8 @@ def create_app(
     @_endpoint
     async def retire(request: Request) -> JSONResponse:
         require_admin(request)
+        if keystore.is_replica:
+            raise ApiError(409, "read-only replica")
         data = await _read_json_object(request, _BODY_LIMIT)
         before_epoch = data.get("before_epoch")
         if type(before_epoch) is not int:
@@ -678,6 +714,9 @@ def create_app(
             405: _json_http_error,
             StarletteHTTPException: _json_http_error,
         },
+        middleware=(
+            [Middleware(_ReplicaRefreshMiddleware, keystore=keystore)] if keystore.is_replica else []
+        ),
     )
     app.state.keystore = keystore
     app.state.argon_params = argon_params
