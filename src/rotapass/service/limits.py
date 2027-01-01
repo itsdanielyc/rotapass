@@ -7,12 +7,20 @@ Two token buckets, all held in this process only:
   a ``client`` field.
 
 ``begin_verify`` refuses (returns a Retry-After in seconds) when the
-relevant bucket is empty, without the caller running Argon2.  One
-exception keeps a lockout from being cheap: when the user bucket is empty
-an attempt carrying a client whose bucket is not empty is allowed through
-if that (user, client) pair has had no failures since the user's last
-successful login.  Failures per pair are remembered per user "generation"
-and a success bumps the generation, forgetting them without a scan.
+relevant bucket is empty, without the caller running Argon2.  Otherwise
+it spends the tokens up front and returns a :class:`VerifyAttempt`
+handle: recording a failure keeps the user token spent, recording a
+success refills the bucket, and refunding (the caller does this when a
+request ends without an answer, e.g. a 503) gives the token back.  The
+reservation is what closes the concurrency window: simultaneous
+attempts cannot all pass the check against the same tokens.
+
+One exception keeps an attacker from cheaply locking a user out: when
+the user bucket is empty, an attempt is allowed through (without
+spending a user token) only if its (user, client) pair is *trusted* --
+it has had a successful login in this process and no failure since.  A
+failure from a trusted pair removes its trust until its next success.
+Inventing fresh client strings therefore buys an attacker nothing.
 
 Keys are HMAC-SHA256 digests under a random per-process key, so neither
 user ids nor client strings are retained.  Each table is a bounded LRU.
@@ -32,7 +40,7 @@ from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
 
-__all__ = ["LoginLimiter"]
+__all__ = ["LoginLimiter", "VerifyAttempt"]
 
 _EPS = 1e-9
 
@@ -41,13 +49,11 @@ _EPS = 1e-9
 class _Bucket:
     tokens: float
     updated: float
-    generation: int = 0
 
 
 @dataclass
 class _Pair:
-    failures: int
-    generation: int
+    trusted: bool
 
 
 def _capacity(name: str, value: int) -> int:
@@ -125,30 +131,33 @@ class LoginLimiter:
             table.move_to_end(key)
         return bucket
 
-    def _pair_clean(self, pair_key: bytes, generation: int) -> bool:
+    def _pair_trusted(self, pair_key: bytes) -> bool:
         pair = self._pairs.get(pair_key)
         if pair is None:
-            return True
+            return False
         self._pairs.move_to_end(pair_key)
-        return pair.generation != generation
+        return pair.trusted
 
-    def begin_verify(self, user: bytes, client: bytes | None) -> int | None:
-        """Gate a verify attempt before Argon2.
+    def begin_verify(self, user: bytes, client: bytes | None) -> VerifyAttempt | int:
+        """Gate a verify attempt before Argon2 and reserve its tokens.
 
         Returns seconds until the next token (for ``Retry-After``) when the
-        attempt must be refused, else ``None``.  An allowed attempt carrying
-        a client spends one client token.
+        attempt must be refused.  Otherwise spends one client token (if a
+        client was given and that limit is on) and, unless this is a
+        trusted-client bypass, one user token, and returns the handle the
+        caller settles with :meth:`record_failure`, :meth:`record_success`,
+        or ``attempt.refund()`` if no answer is produced.
         """
         user_enabled = self.login_failures > 0
         client_enabled = client is not None and self.client_attempts > 0
-        if not user_enabled and not client_enabled:
-            return None
-        now = float(self._clock())
         user_key = self._digest(b"user", user) if user_enabled else b""
+        pair_key = self._digest(b"pair", user, client) if user_enabled and client is not None else b""
+        if not user_enabled and not client_enabled:
+            return VerifyAttempt(self, b"", b"", False)
         client_key = (
             self._digest(b"client", client) if client is not None and self.client_attempts > 0 else b""
         )
-        pair_key = self._digest(b"pair", user, client) if user_enabled and client is not None else b""
+        now = float(self._clock())
         with self._lock:
             client_bucket = None
             if client_enabled:
@@ -156,16 +165,20 @@ class LoginLimiter:
                 self._refill(client_bucket, self.client_attempts, self.client_refill_seconds, now)
                 if client_bucket.tokens < 1.0 - _EPS:
                     return self._retry_after(client_bucket.tokens, self.client_refill_seconds)
+            reserved = False
+            user_bucket = None
             if user_enabled:
                 user_bucket = self._bucket(self._users, user_key, self.login_failures, now)
                 self._refill(user_bucket, self.login_failures, self.login_refill_seconds, now)
-                if user_bucket.tokens < 1.0 - _EPS:
-                    clean = client is not None and self._pair_clean(pair_key, user_bucket.generation)
-                    if not clean:
-                        return self._retry_after(user_bucket.tokens, self.login_refill_seconds)
+                if user_bucket.tokens >= 1.0 - _EPS:
+                    reserved = True
+                elif not (pair_key and self._pair_trusted(pair_key)):
+                    return self._retry_after(user_bucket.tokens, self.login_refill_seconds)
             if client_bucket is not None:
                 client_bucket.tokens = max(0.0, client_bucket.tokens - 1.0)
-            return None
+            if reserved and user_bucket is not None:
+                user_bucket.tokens = max(0.0, user_bucket.tokens - 1.0)
+            return VerifyAttempt(self, user_key, pair_key, reserved)
 
     def begin_register(self, client: bytes | None) -> int | None:
         """Gate a register attempt: spend one client token if allowed."""
@@ -181,41 +194,58 @@ class LoginLimiter:
             bucket.tokens = max(0.0, bucket.tokens - 1.0)
             return None
 
-    def record_failure(self, user: bytes, client: bytes | None) -> None:
-        """Spend one per-user token for a failed verify; note the pair."""
-        if self.login_failures == 0:
-            return
-        now = float(self._clock())
-        user_key = self._digest(b"user", user)
-        pair_key = self._digest(b"pair", user, client) if client is not None else b""
+    def _refund(self, attempt: VerifyAttempt) -> None:
+        """Give a reserved user token back (no-op once settled)."""
+        now = float(self._clock()) if attempt.reserved and self.login_failures > 0 else 0.0
         with self._lock:
-            bucket = self._bucket(self._users, user_key, self.login_failures, now)
+            if attempt._settled:
+                return
+            attempt._settled = True
+            if not attempt.reserved or self.login_failures == 0 or not attempt.user_key:
+                return
+            bucket = self._bucket(self._users, attempt.user_key, self.login_failures, now)
             self._refill(bucket, self.login_failures, self.login_refill_seconds, now)
-            bucket.tokens = max(0.0, bucket.tokens - 1.0)
-            if pair_key:
-                pair = self._pairs.get(pair_key)
-                if pair is None:
-                    self._pairs[pair_key] = _Pair(1, bucket.generation)
-                    self._evict(self._pairs)
-                else:
-                    self._pairs.move_to_end(pair_key)
-                    if pair.generation != bucket.generation:
-                        pair.generation = bucket.generation
-                        pair.failures = 1
-                    else:
-                        pair.failures += 1
+            bucket.tokens = min(float(self.login_failures), bucket.tokens + 1.0)
 
-    def record_success(self, user: bytes, client: bytes | None = None) -> None:
-        """Refill the per-user bucket to full and forget pair failures."""
-        if self.login_failures == 0:
-            return
-        now = float(self._clock())
-        user_key = self._digest(b"user", user)
-        pair_key = self._digest(b"pair", user, client) if client is not None else b""
+    def record_failure(self, attempt: VerifyAttempt) -> None:
+        """Settle an attempt as failed: its reserved token stays spent and
+        its (user, client) pair, if trusted, loses that trust."""
         with self._lock:
-            bucket = self._bucket(self._users, user_key, self.login_failures, now)
+            if attempt._settled:
+                return
+            attempt._settled = True
+            if attempt.pair_key:
+                self._pairs.pop(attempt.pair_key, None)
+
+    def record_success(self, attempt: VerifyAttempt) -> None:
+        """Settle an attempt as successful: refill the user bucket to full
+        and mark its (user, client) pair trusted."""
+        now = float(self._clock()) if self.login_failures > 0 else 0.0
+        with self._lock:
+            if attempt._settled:
+                return
+            attempt._settled = True
+            if self.login_failures == 0:
+                return
+            bucket = self._bucket(self._users, attempt.user_key, self.login_failures, now)
             bucket.tokens = float(self.login_failures)
             bucket.updated = now
-            bucket.generation += 1
-            if pair_key:
-                self._pairs.pop(pair_key, None)
+            if attempt.pair_key:
+                self._pairs[attempt.pair_key] = _Pair(True)
+                self._pairs.move_to_end(attempt.pair_key)
+                self._evict(self._pairs)
+
+
+@dataclass
+class VerifyAttempt:
+    """One reserved verify attempt; settle it exactly once."""
+
+    limiter: LoginLimiter
+    user_key: bytes
+    pair_key: bytes
+    reserved: bool
+    _settled: bool = False
+
+    def refund(self) -> None:
+        """Return the reserved token (call when no answer is produced)."""
+        self.limiter._refund(self)

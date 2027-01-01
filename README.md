@@ -35,8 +35,9 @@ does not reveal the new one. Any language can call it over HTTP.
 - **Login throttling:** failed logins are limited per user by default
   (10 failures, then `429` with `Retry-After`, refilling one token per
   minute), and per client when your app passes a `client` id — without
-  running Argon2 for refused attempts, and without letting one client
-  cheaply lock a user out entirely (see
+  running Argon2 for refused attempts. A client that has previously
+  logged the user in can still get in while the bucket is empty, but
+  inventing new client ids cannot bypass the limit (see
   [docs/keyholder.md](docs/keyholder.md), "Login attempt limits"). Your
   app may still throttle further.
 

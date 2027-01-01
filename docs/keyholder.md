@@ -100,10 +100,13 @@ state file rather than inventing one.
 
 Online password guessing through `/v1/verify` is throttled by default:
 
-- **Per user:** each failed verify (`200 {"ok": false}`, including
-  unknown users submitted with `record: null`) spends one token from the
-  user's bucket — capacity 10 by default, refilling one token per 60 s.
-  A successful verify refills the bucket to full. When the bucket is
+- **Per user:** each verify attempt reserves one token from the user's
+  bucket up front — capacity 10 by default, refilling one token per
+  60 s — so concurrent attempts cannot all pass against the same
+  tokens. A failed verify (`200 {"ok": false}`, including unknown users
+  submitted with `record: null`) keeps the token spent; a successful
+  verify refills the bucket to full; a request that ends without an
+  answer (e.g. `503`) refunds the reserved token. When the bucket is
   empty, verify answers `429 {"error": "too many attempts"}` with
   `Retry-After` set to the seconds until the next token (rounded up),
   without running Argon2 or touching the record.
@@ -119,17 +122,18 @@ Online password guessing through `/v1/verify` is throttled by default:
 attacker who sprays guesses at one account lock the real user out. So
 when the user bucket is empty, an attempt is still let through to
 Argon2 if it carries a `client` whose own bucket is not empty *and*
-that (user, client) pair has had no failures since the user's last
-successful login. A legitimate user arriving from a client with no
-recent failures for their account therefore still gets in (and their
-success refills the bucket). The cost: an attacker guessing from many
-different clients can still exhaust the user bucket and keep guessing
-— one bypass attempt per clean client, each subject to that client's
-own bucket — so this slows guessing down rather than stopping a
-distributed attacker outright, and the user-facing result while the
-bucket is empty and no clean client is presented is `429` (show a
-"wait and try again" message), never a false refusal of a correct
-password presented from a clean client.
+that (user, client) pair is trusted: it has had a successful login
+before, in this process's memory, and no failure since that success (a
+failure from a trusted pair removes its trust until its next success).
+An attacker therefore **cannot bypass the per-user limit** by inventing
+fresh client strings — a client that has never succeeded for the
+account gets `429` like any other attempt, so the limit means what it
+says. The user whose account is being attacked can still log in from a
+client they have logged in from before (and their success refills the
+bucket); from a new client they must wait for the bucket to refill
+(`429` — show a "wait and try again" message). Trust is remembered
+only in memory: it is lost on restart and when its bounded-LRU entry
+is evicted.
 
 Limits are **in memory, per process**: they reset on restart, and with
 several instances behind a load balancer the effective limit is

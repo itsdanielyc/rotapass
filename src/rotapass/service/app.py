@@ -468,94 +468,102 @@ def create_app(
             raise ApiError(400, "record must be a string or null")
         # Refuse here, before Argon2 and before touching the record, when
         # the per-user failure bucket (or the per-client attempt bucket)
-        # is empty -- unless a clean client may bypass the user bucket.
-        if (retry_after := login_limiter.begin_verify(uid, client_id)) is not None:
-            raise ApiError(429, "too many attempts", headers={"Retry-After": str(retry_after)})
+        # is empty -- unless this is a trusted (user, client) pair.  An
+        # allowed attempt reserves its user token immediately, so
+        # concurrent attempts cannot all pass against the same tokens;
+        # the finally below refunds it if no answer is produced.
+        gate = login_limiter.begin_verify(uid, client_id)
+        if isinstance(gate, int):
+            raise ApiError(429, "too many attempts", headers={"Retry-After": str(gate)})
+        attempt = gate
 
         def fail() -> JSONResponse:
-            login_limiter.record_failure(uid, client_id)
+            login_limiter.record_failure(attempt)
             return JSONResponse({"ok": False})
 
         def succeed() -> JSONResponse:
-            login_limiter.record_success(uid, client_id)
+            login_limiter.record_success(attempt)
             return JSONResponse({"ok": True})
 
-        snap = keystore.snapshot()
-        snapshot = snap.key
-        env = None
-        if isinstance(record_field, str):
-            try:
-                env = decode_envelope(record_field)
-            except ValueError:
-                env = None
-        # Cheap envelope checks first (unparsable, future epoch, creation
-        # epoch inconsistent or retired below the floor).  On rejection
-        # run the dummy Argon2 with the configured parameters, so the
-        # timing does not reveal which case happened (envelope params
-        # and chain length of accepted records remain visible by
-        # construction; Argon2 dominates the rest).
-        creation = record_creation_epoch(env.record) if env is not None else None
-        if (
-            env is None
-            or creation is None
-            or env.epoch > snap.epoch
-            or creation > env.epoch
-            or creation > snap.epoch
-            or creation < snap.min_creation_epoch
-        ):
-            await _argon(password, _DUMMY_SALT, argon_params, limiter)
-            return fail()
-        x = await _argon(password, env.salt, env.params, limiter)
-        record = env.record
-        if env.epoch < snapshot.epoch:
-            try:
-                record = await asyncio.to_thread(
-                    _bring_record,
-                    record,
-                    tuple(snapshot.issued_tokens[env.epoch : snapshot.epoch]),
-                )
-            except Exception:
+        try:
+            snap = keystore.snapshot()
+            snapshot = snap.key
+            env = None
+            if isinstance(record_field, str):
+                try:
+                    env = decode_envelope(record_field)
+                except ValueError:
+                    env = None
+            # Cheap envelope checks first (unparsable, future epoch, creation
+            # epoch inconsistent or retired below the floor).  On rejection
+            # run the dummy Argon2 with the configured parameters, so the
+            # timing does not reveal which case happened (envelope params
+            # and chain length of accepted records remain visible by
+            # construction; Argon2 dominates the rest).
+            creation = record_creation_epoch(env.record) if env is not None else None
+            if (
+                env is None
+                or creation is None
+                or env.epoch > snap.epoch
+                or creation > env.epoch
+                or creation > snap.epoch
+                or creation < snap.min_creation_epoch
+            ):
+                await _argon(password, _DUMMY_SALT, argon_params, limiter)
                 return fail()
-        try:
-            ok = await asyncio.to_thread(_verify, snapshot, uid, x, record)
-        except Exception:
-            ok = False
-        if not ok:
-            return fail()
-        # Decide on a refresh against the LATEST key state, so a rotate or
-        # retire that landed during Argon2 is respected.
-        latest = keystore.snapshot()
-        if creation >= latest.epoch and env.params == argon_params:
-            return succeed()
-        # Refresh: move the record to the current epoch, and to the
-        # configured Argon2 parameters (with a fresh salt) if they differ.
-        refreshed = None
-        try:
-            if env.params != argon_params:
-                salt, params = os.urandom(SALT_LEN), argon_params
-                fresh_x = await _argon(password, salt, params, limiter)
-            else:
-                salt, params, fresh_x = env.salt, env.params, x
-            _snap, refreshed = await mint(
-                uid,
-                fresh_x,
-                lambda snap, fresh_record: encode_envelope(snap.epoch, params, salt, fresh_record),
-            )
-        except ApiError as exc:
-            # 503 = limiter busy or mint retries exhausted: expected, not an error.
-            if exc.status != 503:
+            x = await _argon(password, env.salt, env.params, limiter)
+            record = env.record
+            if env.epoch < snapshot.epoch:
+                try:
+                    record = await asyncio.to_thread(
+                        _bring_record,
+                        record,
+                        tuple(snapshot.issued_tokens[env.epoch : snapshot.epoch]),
+                    )
+                except Exception:
+                    return fail()
+            try:
+                ok = await asyncio.to_thread(_verify, snapshot, uid, x, record)
+            except Exception:
+                ok = False
+            if not ok:
+                return fail()
+            # Decide on a refresh against the LATEST key state, so a rotate or
+            # retire that landed during Argon2 is respected.
+            latest = keystore.snapshot()
+            if creation >= latest.epoch and env.params == argon_params:
+                return succeed()
+            # Refresh: move the record to the current epoch, and to the
+            # configured Argon2 parameters (with a fresh salt) if they differ.
+            refreshed = None
+            try:
+                if env.params != argon_params:
+                    salt, params = os.urandom(SALT_LEN), argon_params
+                    fresh_x = await _argon(password, salt, params, limiter)
+                else:
+                    salt, params, fresh_x = env.salt, env.params, x
+                _snap, refreshed = await mint(
+                    uid,
+                    fresh_x,
+                    lambda snap, fresh_record: encode_envelope(snap.epoch, params, salt, fresh_record),
+                )
+            except ApiError as exc:
+                # 503 = limiter busy or mint retries exhausted: expected, not an error.
+                if exc.status != 503:
+                    logger.exception("could not build a refreshed record")
+            except Exception:
                 logger.exception("could not build a refreshed record")
-        except Exception:
-            logger.exception("could not build a refreshed record")
-        if refreshed is not None:
-            login_limiter.record_success(uid, client_id)
-            return JSONResponse({"ok": True, "record": refreshed})
-        # Best effort: the stored record still works, so say ok without a new
-        # one. But if a retire made the stored record dead meanwhile, "ok"
-        # would strand the user: ask the caller to retry instead.
-        if creation < keystore.snapshot().min_creation_epoch:
-            raise ApiError(503, "key state is changing; retry", headers={"Retry-After": "1"})
-        return succeed()
+            if refreshed is not None:
+                login_limiter.record_success(attempt)
+                return JSONResponse({"ok": True, "record": refreshed})
+            # Best effort: the stored record still works, so say ok without a new
+            # one. But if a retire made the stored record dead meanwhile, "ok"
+            # would strand the user: ask the caller to retry instead.
+            if creation < keystore.snapshot().min_creation_epoch:
+                raise ApiError(503, "key state is changing; retry", headers={"Retry-After": "1"})
+            return succeed()
+        finally:
+            attempt.refund()
 
     @_endpoint
     async def rotate(request: Request) -> JSONResponse:

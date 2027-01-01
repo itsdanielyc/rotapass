@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -69,6 +70,13 @@ def _count_argon(monkeypatch):
 
     monkeypatch.setattr(app_module, "argon2id_hash", counting)
     return calls
+
+
+def _fail(limiter, user, client=None):
+    res = limiter.begin_verify(user, client)
+    assert not isinstance(res, int)
+    limiter.record_failure(res)
+    return res
 
 
 def test_ten_failures_then_429_no_argon_and_retry_after(tmp_path, monkeypatch):
@@ -146,37 +154,69 @@ def test_unknown_user_record_null_counts_as_failure(tmp_path, monkeypatch):
     assert len(calls) == 2
 
 
-def test_correct_password_with_clean_client_bypasses_empty_user_bucket(tmp_path, monkeypatch):
+def test_brand_new_client_cannot_bypass_empty_user_bucket(tmp_path, monkeypatch):
     clock = FakeClock()
     svc = _limited(tmp_path, clock, login_failures=2, login_refill_seconds=60)
     record = register(svc.client)
     calls = _count_argon(monkeypatch)
     good = "correct horse battery staple"
 
-    # Exhaust alice's bucket from client A.
+    # An attacker exhausts alice's bucket; inventing a fresh client
+    # string does not buy them another guess, even with the right password.
     for _ in range(2):
-        assert _ver(svc.client, "alice", "wrong", record, "client-a").json() == {"ok": False}
-    # No client: refused without Argon2, even with the right password.
+        assert _ver(svc.client, "alice", "wrong", record, "attacker").json() == {"ok": False}
+    r = _ver(svc.client, "alice", good, record, "brand-new-client")
+    assert r.status_code == 429 and r.headers["Retry-After"] == "60"
+    assert len(calls) == 2  # refused before Argon2
+    r = _ver(svc.client, "alice", good, record, "attacker")
+    assert r.status_code == 429 and len(calls) == 2
     r = _ver(svc.client, "alice", good, record)
     assert r.status_code == 429 and len(calls) == 2
-    # Client A already failed for alice: refused without Argon2.
-    r = _ver(svc.client, "alice", good, record, "client-a")
-    assert r.status_code == 429 and len(calls) == 2
-    # A clean client (no failures for alice) still gets in, and resets the bucket.
-    r = _ver(svc.client, "alice", good, record, "client-b")
-    assert r.status_code == 200 and r.json() == {"ok": True}
 
-    # Exhaust again from A; a wrong guess from clean client C spends C's
-    # one bypass (and makes C dirty), so C cannot then log in either.
+
+def test_trusted_client_can_login_when_user_bucket_empty(tmp_path, monkeypatch):
+    clock = FakeClock()
+    svc = _limited(tmp_path, clock, login_failures=2, login_refill_seconds=60)
+    record = register(svc.client)
+    calls = _count_argon(monkeypatch)
+    good = "correct horse battery staple"
+
+    # A successful login makes (alice, "mine") a trusted pair.
+    assert _ver(svc.client, "alice", good, record, "mine").json() == {"ok": True}
+    # An attacker then exhausts the bucket.
     for _ in range(2):
-        assert _ver(svc.client, "alice", "wrong", record, "client-a").json() == {"ok": False}
-    before = len(calls)
-    assert _ver(svc.client, "alice", "wrong", record, "client-c").json() == {"ok": False}
-    assert len(calls) == before + 1  # bypass attempt did run Argon2
-    r = _ver(svc.client, "alice", good, record, "client-c")
-    assert r.status_code == 429 and len(calls) == before + 1
-    r = _ver(svc.client, "alice", good, record, "client-d")
+        assert _ver(svc.client, "alice", "wrong", record, "attacker").json() == {"ok": False}
+    # A client that has never succeeded is refused...
+    r = _ver(svc.client, "alice", good, record, "brand-new-client")
+    assert r.status_code == 429 and len(calls) == 3
+    # ...but the trusted client still gets in, and its success refills.
+    r = _ver(svc.client, "alice", good, record, "mine")
     assert r.status_code == 200 and r.json() == {"ok": True}
+    assert len(calls) == 4
+    for _ in range(2):
+        assert _ver(svc.client, "alice", "wrong", record, "attacker").json() == {"ok": False}
+    assert _ver(svc.client, "alice", good, record).status_code == 429
+
+
+def test_trusted_client_loses_trust_after_a_failure(tmp_path):
+    clock = FakeClock()
+    svc = _limited(tmp_path, clock, login_failures=2, login_refill_seconds=60)
+    record = register(svc.client)
+    good = "correct horse battery staple"
+
+    assert _ver(svc.client, "alice", good, record, "mine").json() == {"ok": True}
+    for _ in range(2):
+        assert _ver(svc.client, "alice", "wrong", record, "attacker").json() == {"ok": False}
+    # The trusted client's bypass attempt runs, fails, and spends its trust.
+    assert _ver(svc.client, "alice", "wrong", record, "mine").json() == {"ok": False}
+    assert _ver(svc.client, "alice", good, record, "mine").status_code == 429
+    # Trust is not restored by somebody else's success after a refill:
+    # only a success from the trusted pair itself re-earns it.
+    clock.advance(120)
+    assert _ver(svc.client, "alice", good, record, "someone-else").json() == {"ok": True}
+    for _ in range(2):
+        assert _ver(svc.client, "alice", "wrong", record, "attacker").json() == {"ok": False}
+    assert _ver(svc.client, "alice", good, record, "mine").status_code == 429
 
 
 def test_per_client_limit_counts_verify_attempts(tmp_path, monkeypatch):
@@ -312,7 +352,9 @@ def test_limiter_tables_are_bounded_and_keyed_by_hmac():
         max_entries=3,
     )
     for i in range(10):
-        limiter.record_failure(f"user{i}".encode(), f"client{i}".encode())
+        res = limiter.begin_verify(f"user{i}".encode(), f"client{i}".encode())
+        assert not isinstance(res, int)
+        limiter.record_success(res)  # trusted pair entry
         assert limiter.begin_register(f"client{i}".encode()) is None
     assert len(limiter._users) == 3
     assert len(limiter._clients) == 3
@@ -331,12 +373,12 @@ def test_limiter_tables_are_bounded_and_keyed_by_hmac():
         clock=clock,
         max_entries=3,
     )
-    limiter.record_failure(b"alice", None)
-    other.record_failure(b"alice", None)
+    _fail(limiter, b"alice")
+    _fail(other, b"alice")
     assert list(limiter._users) != list(other._users)  # per-process random key
 
 
-def test_limiter_record_failure_is_thread_safe():
+def test_limiter_reservation_caps_concurrent_attempts():
     from rotapass.service.limits import LoginLimiter
 
     clock = FakeClock()
@@ -347,11 +389,109 @@ def test_limiter_record_failure_is_thread_safe():
         client_refill_seconds=1,
         clock=clock,
     )
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        list(pool.map(lambda _: limiter.record_failure(b"alice", None), range(50)))
+
+    def attempt(_):
+        res = limiter.begin_verify(b"alice", None)
+        if isinstance(res, int):
+            return res
+        limiter.record_failure(res)
+        return None
+
+    with ThreadPoolExecutor(max_workers=20) as pool:
+        results = list(pool.map(attempt, range(20)))
+    # Tokens are spent up front, so exactly 10 attempts get through.
+    assert results.count(None) == 10
+    assert [r for r in results if r is not None] == [60] * 10
     (bucket,) = limiter._users.values()
     assert bucket.tokens == 0
     assert limiter.begin_verify(b"alice", None) == 60
+
+
+def test_limiter_refund_returns_reserved_token():
+    from rotapass.service.limits import LoginLimiter
+
+    limiter = LoginLimiter(
+        login_failures=1,
+        login_refill_seconds=60,
+        client_attempts=0,
+        client_refill_seconds=1,
+        clock=FakeClock(),
+    )
+    first = limiter.begin_verify(b"alice", None)
+    assert not isinstance(first, int)
+    first.refund()
+    first.refund()  # exactly-once: a second refund must not mint a token
+    second = limiter.begin_verify(b"alice", None)
+    assert not isinstance(second, int)
+    limiter.record_failure(second)
+    second.refund()  # no-op after the failure settled the attempt
+    assert limiter.begin_verify(b"alice", None) == 60
+
+
+def test_503_returns_reserved_user_token(tmp_path, monkeypatch):
+    clock = FakeClock()
+    svc = _limited(
+        tmp_path,
+        clock,
+        login_failures=1,
+        login_refill_seconds=60,
+        max_concurrent_argon=1,
+    )
+    record = register(svc.client)
+    entered = threading.Event()
+    release = threading.Event()
+    real = app_module.argon2id_hash
+
+    def slow(password, salt, params=TEST_ONLY):
+        entered.set()
+        release.wait(timeout=10)
+        return real(password, salt, params)
+
+    monkeypatch.setattr(app_module, "argon2id_hash", slow)
+    results = {}
+
+    def verify_wrong(key):
+        results[key] = _ver(svc.client, "alice", "wrong", record)
+
+    # First verify reserves the sole user token, then blocks in Argon2.
+    t = threading.Thread(target=verify_wrong, args=("first",))
+    t.start()
+    try:
+        assert entered.wait(timeout=10)
+        # A concurrent attempt now finds the token already reserved.
+        assert _ver(svc.client, "alice", "wrong", record).status_code == 429
+    finally:
+        release.set()
+        t.join(timeout=10)
+    assert not t.is_alive()
+    assert results["first"].status_code == 200
+    assert results["first"].json() == {"ok": False}
+
+    # Refill one token, occupy the Argon2 slot with a register blocker,
+    # and make the next verify end in 503 before answering.
+    clock.advance(60)
+    entered.clear()
+    release.clear()
+
+    def blocker():
+        results["blocker"] = _reg(svc.client, "bob", "pw-bob")
+
+    bt = threading.Thread(target=blocker)
+    bt.start()
+    try:
+        assert entered.wait(timeout=10)
+        r = _ver(svc.client, "alice", "wrong", record)
+        assert r.status_code == 503 and r.headers["Retry-After"] == "1"
+    finally:
+        release.set()
+        bt.join(timeout=10)
+    assert not bt.is_alive()
+    assert results["blocker"].status_code == 200
+    # The 503 gave the reserved token back: one failure is allowed...
+    r = _ver(svc.client, "alice", "wrong", record)
+    assert r.status_code == 200 and r.json() == {"ok": False}
+    # ...and that failure spends it again.
+    assert _ver(svc.client, "alice", "wrong", record).status_code == 429
 
 
 @pytest.mark.parametrize(

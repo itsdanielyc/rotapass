@@ -92,9 +92,12 @@ On success with a stale record the service brings it to the current
 epoch with the public tokens and returns a freshly created record;
 your app does not need to do any cryptography.
 
-**Attempt limits.** Each `200 {"ok": false}` (including `record: null`)
-spends one token from the user's bucket (default capacity 10, refilling
-one token per 60 s); a successful verify refills it to full. If the
+**Attempt limits.** Each verify attempt reserves one token from the
+user's bucket up front (default capacity 10, refilling one token per
+60 s), so concurrent attempts cannot all pass against the same tokens:
+a `200 {"ok": false}` (including `record: null`) keeps the token spent,
+a successful verify refills the bucket to full, and a request that ends
+without an answer (e.g. `503`) refunds the reserved token. If the
 request carries a `client`, each verify/register attempt also spends one
 token from that client's bucket (default capacity 100, refilling one per
 second). Defaults are configurable on `serve`
@@ -104,11 +107,12 @@ second). Defaults are configurable on `serve`
 `--client-refill-seconds`/`ROTAPASS_CLIENT_REFILL_SECONDS`; a capacity of
 0 disables that limit). One protection against lockout: when the user
 bucket is empty, an attempt is still allowed through if it carries a
-`client` whose bucket is not empty and that (user, client) pair has had
-no failures since the user's last successful login — so a legitimate
-user on a clean client can still log in even after an attacker on other
-clients exhausts the bucket. See [keyholder.md](keyholder.md) ("Login
-attempt limits") for the trade-off.
+`client` whose bucket is not empty and that (user, client) pair is
+trusted — it has had a successful login before and no failure since —
+so a legitimate user can still log in from a previously used client
+even after an attacker exhausts the bucket, while a client that has
+never succeeded cannot bypass the limit. See [keyholder.md](keyholder.md)
+("Login attempt limits") for the trade-off.
 
 ### `POST /v1/rotate` (admin token)
 
