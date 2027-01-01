@@ -31,8 +31,8 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from ..hashing import OWASP_MIN, Argon2Params, argon2id_hash
-from ..mrcv import ModuleRCV, MRCVKey
+from ..crypto.hashing import OWASP_MIN, Argon2Params, argon2id_hash
+from ..crypto.mrcv import ModuleRCV, MRCVKey
 from .envelope import (
     SALT_LEN,
     apply_tokens_to_envelopes,

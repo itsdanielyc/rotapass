@@ -9,7 +9,7 @@ import os
 import sys
 from pathlib import Path
 
-from ..hashing import OWASP_MIN, TEST_ONLY
+from ..crypto.hashing import OWASP_MIN, TEST_ONLY
 from .app import create_app
 from .keystore import (
     Keystore,

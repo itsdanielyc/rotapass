@@ -37,7 +37,7 @@ from pathlib import Path
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from ..mrcv import ModuleRCV, MRCVKey
+from ..crypto.mrcv import ModuleRCV, MRCVKey
 
 __all__ = [
     "KeystoreError",

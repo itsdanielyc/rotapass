@@ -104,7 +104,7 @@ from typing import Any
 
 import numpy as np
 
-from .interface import X_LEN, SchemeInfo
+from .scheme import X_LEN, SchemeInfo
 
 __all__ = ["MRCVKey", "ModuleRCV"]
 

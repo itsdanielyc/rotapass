@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 from argon2.low_level import Type, hash_secret_raw
 
-from .interface import X_LEN
+from .scheme import X_LEN
 
 
 @dataclass(frozen=True)

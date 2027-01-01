@@ -1,343 +1,62 @@
-"""Tests for the rotapass HTTP service, envelope and keystore."""
+"""Tests for the rotapass HTTP service (rotapass.service.app endpoints)."""
 
 from __future__ import annotations
 
 import base64
 import inspect
-import json
-import os
-import struct
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from starlette.testclient import TestClient
 
-from rotapass.hashing import TEST_ONLY, Argon2Params
-from rotapass.mrcv import ModuleRCV
+from rotapass.crypto.hashing import TEST_ONLY, Argon2Params
 from rotapass.service import app as app_module
 from rotapass.service.app import ApiError, _ArgonLimiter, create_app
-from rotapass.service.cli import main as cli_main
-from rotapass.service.envelope import (
-    apply_tokens_to_envelope,
-    decode_envelope,
-    encode_envelope,
+from rotapass.service.envelope import decode_envelope, encode_envelope
+from rotapass.service.keystore import Keystore, generate_master_key
+
+from ..conftest import (
+    ADMIN_HEADERS,
+    ADMIN_TOKEN,
+    API_HEADERS,
+    API_TOKEN,
+    make_service,
+    register,
+    rekey,
+    retire,
+    rotate,
+    verify,
 )
-from rotapass.service.keystore import (
-    Keystore,
-    KeystoreError,
-    acquire_state_lock,
-    atomic_write,
-    decode_master_key,
-    generate_master_key,
-    load_master_key_from_env,
-)
-
-API_TOKEN = "api-token-" + "a" * 40
-ADMIN_TOKEN = "admin-token-" + "b" * 40
-API_HEADERS = {"Authorization": f"Bearer {API_TOKEN}"}
-ADMIN_HEADERS = {"Authorization": f"Bearer {ADMIN_TOKEN}"}
-SALT = bytes(range(16))
-RECORD = b"\x01" + b"\x00" * 8 + b"record-body"
 
 
-def make_service(tmp_path, name="state.bin", master=None, params=TEST_ONLY, **kw):
-    master = master or generate_master_key()
-    state = tmp_path / name
-    ks = Keystore.create(state, master)
-    app = create_app(
-        ks, api_token=API_TOKEN, admin_token=ADMIN_TOKEN, argon_params=params, **kw
-    )
-    client = TestClient(app, raise_server_exceptions=False)
-    return SimpleNamespace(
-        client=client, ks=ks, master=master, state=state, app=app
-    )
+def _rotate_and_retire_once(svc):
+    state = {"done": False}
+
+    def fire():
+        if not state["done"]:
+            state["done"] = True
+            svc.ks.rotate()
+            svc.ks.retire(svc.ks.snapshot().epoch)
+
+    return fire
 
 
-@pytest.fixture()
-def svc(tmp_path):
-    return make_service(tmp_path)
+def _hook_argon(monkeypatch, call_index, action):
+    import rotapass.service.app as app_mod
 
+    real = app_mod.argon2id_hash
+    calls = {"n": 0}
 
-def register(client, user="alice", password="correct horse battery staple"):
-    r = client.post(
-        "/v1/register",
-        json={"user": user, "password": password},
-        headers=API_HEADERS,
-    )
-    assert r.status_code == 200, r.text
-    return r.json()["record"]
+    def hooked(*a, **k):
+        out = real(*a, **k)
+        calls["n"] += 1
+        if calls["n"] == call_index:
+            action()
+        return out
 
-
-def verify(client, user, password, record):
-    return client.post(
-        "/v1/verify",
-        json={"user": user, "password": password, "record": record},
-        headers=API_HEADERS,
-    )
-
-
-def rotate(client):
-    r = client.post("/v1/rotate", json={}, headers=ADMIN_HEADERS)
-    assert r.status_code == 200, r.text
-    return r.json()
-
-
-def retire(client, before_epoch):
-    return client.post(
-        "/v1/retire", json={"before_epoch": before_epoch}, headers=ADMIN_HEADERS
-    )
-
-
-def rekey(client, records):
-    r = client.post("/v1/rekey", json={"records": records}, headers=API_HEADERS)
-    assert r.status_code == 200, r.text
-    return r.json()
-
-
-# -- envelope ---------------------------------------------------------------
-
-
-def _raw_envelope(**over):
-    fields = dict(fmt=1, epoch=0, m=64, t=1, p=1, salt=SALT, record=RECORD)
-    fields.update(over)
-    return struct.pack(">BQIHB16s", fields["fmt"], fields["epoch"], fields["m"],
-                       fields["t"], fields["p"], fields["salt"]) + fields["record"]
-
-
-def _to_env_string(raw: bytes) -> str:
-    return "rpv1." + base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
-
-
-def test_envelope_round_trip():
-    text = encode_envelope(7, TEST_ONLY, SALT, RECORD)
-    assert text.startswith("rpv1.") and "=" not in text
-    env = decode_envelope(text)
-    assert env.epoch == 7
-    assert env.params == TEST_ONLY
-    assert env.salt == SALT
-    assert env.record == RECORD
-
-
-@pytest.mark.parametrize(
-    "raw",
-    [
-        _raw_envelope(fmt=2),
-        _raw_envelope(fmt=0),
-        _raw_envelope(m=0),
-        _raw_envelope(m=1),
-        _raw_envelope(m=262_145),
-        _raw_envelope(m=131_072, t=3),  # m*t over the work cap
-        _raw_envelope(m=4_000_000_000),
-        _raw_envelope(t=0),
-        _raw_envelope(t=21),
-        _raw_envelope(p=0),
-        _raw_envelope(p=17),
-        _raw_envelope()[:20],
-        _raw_envelope()[:32],  # header only, no record
-    ],
-)
-def test_envelope_decode_rejects_bad_fields(raw):
-    with pytest.raises(ValueError):
-        decode_envelope(_to_env_string(raw))
-
-
-@pytest.mark.parametrize(
-    "text",
-    [
-        "",
-        "rpv1.",
-        "rpv1.!!!",
-        "rpv1.AQID",  # too short
-        "v1." + _to_env_string(_raw_envelope())[5:],
-        _to_env_string(_raw_envelope()) + "=",  # padding not allowed
-        _to_env_string(_raw_envelope()) + " ",  # whitespace
-        _to_env_string(_raw_envelope())[:-1] + "!",  # bad char
-    ],
-)
-def test_envelope_decode_rejects_malformed_strings(text):
-    with pytest.raises(ValueError):
-        decode_envelope(text)
-
-
-def test_envelope_tampered_fields_fail_verify(svc):
-    env_str = register(svc.client)
-    env = decode_envelope(env_str)
-    rec = bytearray(env.record)
-    rec[-1] ^= 1
-    mutations = [
-        encode_envelope(env.epoch + 1, env.params, env.salt, env.record),
-        encode_envelope(env.epoch, Argon2Params(1, 128, 1), env.salt, env.record),
-        encode_envelope(env.epoch, Argon2Params(2, 64, 1), env.salt, env.record),
-        encode_envelope(env.epoch, Argon2Params(1, 64, 2), env.salt, env.record),
-        encode_envelope(env.epoch, env.params, bytes([env.salt[0] ^ 1]) + env.salt[1:], env.record),
-        encode_envelope(env.epoch, env.params, env.salt, bytes(rec)),
-        env_str[:-4] + ("A" if env_str[-4] != "A" else "B") + env_str[-3:],
-    ]
-    bad_fmt = _raw_envelope(fmt=9, m=64, t=1, p=1, record=env.record)
-    mutations.append(_to_env_string(bad_fmt))
-    for mutated in mutations:
-        r = verify(svc.client, "alice", "correct horse battery staple", mutated)
-        assert r.status_code == 200, r.text
-        assert r.json() == {"ok": False}
-
-
-# -- keystore ---------------------------------------------------------------
-
-
-def test_state_round_trip_and_encryption(tmp_path):
-    master = generate_master_key()
-    state = tmp_path / "state.bin"
-    ks = Keystore.create(state, master)
-    key = ks.current_key
-    raw = state.read_bytes()
-    with pytest.raises(ValueError):
-        json.loads(raw)
-    assert key.s not in raw
-    assert base64.b64encode(key.s) not in raw
-    loaded = Keystore.load(state, master)
-    assert loaded.epoch == 0
-    assert loaded.current_key == key
-    assert loaded.public_snapshot() == (0, ())
-
-
-def test_state_wrong_master_key_and_corruption(tmp_path):
-    master = generate_master_key()
-    state = tmp_path / "state.bin"
-    Keystore.create(state, master).rotate()
-    with pytest.raises(KeystoreError, match="wrong master key"):
-        Keystore.load(state, generate_master_key())
-    data = bytearray(state.read_bytes())
-    data[-1] ^= 1
-    state.write_bytes(bytes(data))
-    with pytest.raises(KeystoreError):
-        Keystore.load(state, master)
-    state.write_bytes(b"tiny")
-    with pytest.raises(KeystoreError):
-        Keystore.load(state, master)
-    with pytest.raises(KeystoreError):
-        Keystore.load(tmp_path / "missing.bin", master)
-
-
-def test_state_create_refuses_overwrite(tmp_path):
-    master = generate_master_key()
-    state = tmp_path / "state.bin"
-    Keystore.create(state, master)
-    with pytest.raises(KeystoreError, match="already exists"):
-        Keystore.create(state, master)
-
-
-def test_atomic_write_replaces_and_cleans_up(tmp_path):
-    target = tmp_path / "f.bin"
-    atomic_write(target, b"one")
-    atomic_write(target, b"two-two")
-    assert target.read_bytes() == b"two-two"
-    assert list(tmp_path.glob(".rotapass-state-*")) == []
-
-
-def test_atomic_write_failure_leaves_original(tmp_path, monkeypatch):
-    target = tmp_path / "f.bin"
-    atomic_write(target, b"original")
-
-    def boom(*a, **kw):
-        raise OSError("replace failed")
-
-    monkeypatch.setattr(os, "replace", boom)
-    with pytest.raises(OSError):
-        atomic_write(target, b"new content")
-    monkeypatch.undo()
-    assert target.read_bytes() == b"original"
-    assert list(tmp_path.glob(".rotapass-state-*")) == []
-
-
-def test_rotate_persist_failure_keeps_old_epoch(tmp_path, monkeypatch):
-    master = generate_master_key()
-    state = tmp_path / "state.bin"
-    ks = Keystore.create(state, master)
-
-    def fail(*a):
-        raise OSError("disk full")
-
-    monkeypatch.setattr(ks, "_persist", fail)
-    with pytest.raises(OSError):
-        ks.rotate()
-    assert ks.epoch == 0
-    monkeypatch.undo()
-    ks.rotate()
-    assert ks.epoch == 1
-    assert Keystore.load(state, master).epoch == 1
-
-
-def test_master_key_decoding_and_env(tmp_path):
-    master = generate_master_key()
-    text = base64.b64encode(master).decode()
-    assert decode_master_key(text) == master
-    assert decode_master_key(text.rstrip("=")) == master
-    assert decode_master_key(base64.urlsafe_b64encode(master).decode()) == master
-    with pytest.raises(KeystoreError):
-        decode_master_key("not base64!")
-    with pytest.raises(KeystoreError):
-        decode_master_key(base64.b64encode(b"short").decode())
-    key_file = tmp_path / "master.key"
-    key_file.write_text(text)
-    assert (
-        load_master_key_from_env({"ROTAPASS_MASTER_KEY_FILE": str(key_file)})
-        == master
-    )
-    # File takes precedence over the env var (Docker secrets style).
-    other = generate_master_key()
-    env = {
-        "ROTAPASS_MASTER_KEY_FILE": str(key_file),
-        "ROTAPASS_MASTER_KEY": base64.b64encode(other).decode(),
-    }
-    assert load_master_key_from_env(env) == master
-    assert (
-        load_master_key_from_env({"ROTAPASS_MASTER_KEY": base64.b64encode(other).decode()})
-        == other
-    )
-    with pytest.raises(KeystoreError):
-        load_master_key_from_env({})
-    with pytest.raises(KeystoreError):
-        load_master_key_from_env({"ROTAPASS_MASTER_KEY_FILE": str(tmp_path / "nope")})
-
-
-def test_mrcv_resume_continues_chain():
-    scheme = ModuleRCV()
-    scheme.keygen()  # epoch 0
-    k1 = scheme.keygen()
-    resumed = ModuleRCV.resume(k1.epoch, k1.s, k1.issued_tokens)
-    k2 = resumed.keygen()
-    assert k2.epoch == 2
-    assert len(k2.issued_tokens) == 2
-    # The new token really links k1 -> k2.
-    assert scheme.tokens(k1, k2, [b""]) == [k2.issued_tokens[1]]
-    x = b"\x07" * 32
-    record = scheme.protect(k1, b"alice", x)
-    moved = scheme.apply(k2.issued_tokens[1], record)
-    assert scheme.verify(k2, b"alice", x, moved)
-    with pytest.raises(ValueError):
-        ModuleRCV.resume(2, k1.s, k1.issued_tokens)  # epoch/token mismatch
-    with pytest.raises(ValueError):
-        ModuleRCV.resume(0, b"short", ())
-    with pytest.raises(ValueError):
-        ModuleRCV.resume(-1, k1.s, ())
-
-
-def test_reload_then_rotate_chain_verifies(tmp_path):
-    master = generate_master_key()
-    state = tmp_path / "state.bin"
-    ks = Keystore.create(state, master)
-    ks.rotate()
-    key1 = ks.current_key
-    reloaded = Keystore.load(state, master)
-    key2 = reloaded.rotate()
-    scheme = ModuleRCV()
-    assert scheme.tokens(key1, key2, [b""]) == [key2.issued_tokens[1]]
-
-
-# -- app factory / auth -----------------------------------------------------
+    monkeypatch.setattr(app_mod, "argon2id_hash", hooked)
 
 
 def test_create_app_rejects_bad_tokens(tmp_path):
@@ -403,9 +122,6 @@ def test_token_roles_are_separate(svc):
         svc.client.post("/v1/rekey", json={"records": []}, headers=ADMIN_HEADERS).status_code
         == 401
     )
-
-
-# -- register / verify ------------------------------------------------------
 
 
 def test_register_then_verify_current_epoch_no_refresh(svc):
@@ -507,9 +223,6 @@ def test_verify_always_runs_argon2(svc, monkeypatch):
     assert len(calls) == 1
 
 
-# -- validation -------------------------------------------------------------
-
-
 @pytest.mark.parametrize(
     "body",
     [
@@ -579,9 +292,6 @@ def test_wrong_method_and_path_not_5xx(svc):
     assert svc.client.get("/v1/nope").status_code == 404
 
 
-# -- rotate / tokens / apply ------------------------------------------------
-
-
 def test_rotate_endpoint(svc):
     r = svc.client.post("/v1/rotate", json={}, headers=ADMIN_HEADERS)
     assert r.json() == {"epoch": 1, "token_bytes": 11561}
@@ -647,16 +357,6 @@ def test_apply_validation(svc):
     assert exactly.json()["records"] == ["x"] * 1000
 
 
-def test_apply_helper_uses_only_public_tokens(svc):
-    record = register(svc.client)
-    rotate(svc.client)
-    epoch, tokens = svc.ks.public_snapshot()
-    moved = apply_tokens_to_envelope(record, tokens, epoch)
-    assert decode_envelope(moved).epoch == 1
-    assert apply_tokens_to_envelope("garbage", tokens, epoch) == "garbage"
-    assert verify(svc.client, "alice", "correct horse battery staple", moved).json()["ok"]
-
-
 def test_apply_endpoint_cannot_reach_secret(svc, monkeypatch):
     record = register(svc.client)
     rotate(svc.client)
@@ -678,9 +378,6 @@ def test_apply_endpoint_cannot_reach_secret(svc, monkeypatch):
     assert "snapshot()" in segment
     assert "current_key" not in segment
     assert ".key" not in segment.replace("keystore", "")
-
-
-# -- concurrency ------------------------------------------------------------
 
 
 def test_argon_limiter_unit():
@@ -801,62 +498,6 @@ def test_persistence_across_restart(tmp_path):
     assert r.json()["ok"] is True
 
 
-# -- CLI --------------------------------------------------------------------
-
-
-def test_cli_gen_init_status_rotate(tmp_path, monkeypatch, capsys):
-    assert cli_main(["gen-master-key"]) == 0
-    printed_key = capsys.readouterr().out.strip()
-    assert len(decode_master_key(printed_key)) == 32
-
-    master_text = base64.b64encode(generate_master_key()).decode()
-    monkeypatch.setenv("ROTAPASS_MASTER_KEY", master_text)
-    state = tmp_path / "cli-state.bin"
-    assert cli_main(["init", "--state", str(state)]) == 0
-    assert state.exists()
-    assert cli_main(["init", "--state", str(state)]) != 0  # refuses overwrite
-    capsys.readouterr()
-
-    assert cli_main(["status", "--state", str(state)]) == 0
-    out = capsys.readouterr().out
-    assert "epoch: 0" in out and "tokens: 0" in out and "min_creation_epoch: 0" in out
-    assert master_text not in out
-
-    assert cli_main(["rotate", "--state", str(state)]) == 0
-    out = capsys.readouterr().out
-    assert "epoch: 1" in out
-    ks = Keystore.load(state, decode_master_key(master_text))
-    assert ks.epoch == 1
-    epoch, tokens = ks.public_snapshot()
-    assert base64.b64encode(tokens[0]).decode() not in out  # never prints secrets
-
-
-def test_cli_serve_refuses_bad_config(tmp_path, monkeypatch):
-    state = tmp_path / "s.bin"
-    Keystore.create(state, generate_master_key())
-    monkeypatch.setenv("ROTAPASS_MASTER_KEY", base64.b64encode(generate_master_key()).decode())
-    monkeypatch.delenv("ROTAPASS_API_TOKEN", raising=False)
-    monkeypatch.delenv("ROTAPASS_ADMIN_TOKEN", raising=False)
-    assert cli_main(["serve", "--state", str(state)]) != 0
-    monkeypatch.setenv("ROTAPASS_API_TOKEN", API_TOKEN)
-    monkeypatch.setenv("ROTAPASS_ADMIN_TOKEN", ADMIN_TOKEN)
-    # Wrong master key (state was created with a different one): refuse.
-    assert cli_main(["serve", "--state", str(state)]) != 0
-    assert cli_main(["status", "--state", str(state)]) != 0
-
-
-def test_cli_status_and_rotate_need_master_key(tmp_path, monkeypatch):
-    state = tmp_path / "s.bin"
-    Keystore.create(state, generate_master_key())
-    monkeypatch.delenv("ROTAPASS_MASTER_KEY", raising=False)
-    monkeypatch.delenv("ROTAPASS_MASTER_KEY_FILE", raising=False)
-    assert cli_main(["status", "--state", str(state)]) != 0
-    assert cli_main(["rotate", "--state", str(state)]) != 0
-
-
-# -- rekey / retire -----------------------------------------------------------
-
-
 def test_rekey_endpoint_recreates_at_current_epoch(svc):
     alice = register(svc.client, "alice", "alice-password")
     bob = register(svc.client, "bob", "bob-password")
@@ -910,69 +551,6 @@ def test_retire_endpoint_floor_and_rejections(svc):
     assert loaded.min_creation_epoch == 1 and loaded.snapshot().epoch == 2
 
 
-def test_keystore_snapshot_consistency(tmp_path):
-    master = generate_master_key()
-    state = tmp_path / "state.bin"
-    ks = Keystore.create(state, master)
-    snap0 = ks.snapshot()
-    assert (snap0.epoch, snap0.tokens, snap0.min_creation_epoch) == (0, (), 0)
-    assert snap0.key == ks.current_key
-    ks.rotate()
-    snap1 = ks.snapshot()
-    assert snap1 is not snap0 and snap0.epoch == 0  # old snapshot untouched
-    assert (snap1.epoch, len(snap1.tokens)) == (1, 1)
-    assert ks.public_snapshot() == (1, snap1.key.issued_tokens)
-    ks.retire(1)
-    snap2 = ks.snapshot()
-    assert snap2.min_creation_epoch == 1 and snap2.key == snap1.key
-    with pytest.raises(KeystoreError):
-        ks.retire(0)  # never decreases
-    with pytest.raises(KeystoreError):
-        ks.retire(2)  # beyond current epoch
-    assert ks.snapshot().min_creation_epoch == 1
-
-
-def test_retire_persist_failure_keeps_old_floor(tmp_path, monkeypatch):
-    master = generate_master_key()
-    state = tmp_path / "state.bin"
-    ks = Keystore.create(state, master)
-    ks.rotate()
-
-    def fail(*a):
-        raise OSError("disk full")
-
-    monkeypatch.setattr(ks, "_persist", fail)
-    with pytest.raises(OSError):
-        ks.retire(1)
-    assert ks.snapshot().min_creation_epoch == 0
-    monkeypatch.undo()
-    ks.retire(1)
-    assert Keystore.load(state, master).min_creation_epoch == 1
-
-
-def test_old_state_format_without_floor_defaults_to_zero(tmp_path):
-    master = generate_master_key()
-    state = tmp_path / "state.bin"
-    ks = Keystore.create(state, master)
-    ks.rotate()
-    key = ks.current_key
-    obj = {
-        "format": 1,
-        "epoch": key.epoch,
-        "s": base64.b64encode(key.s).decode(),
-        "tokens": [base64.b64encode(t).decode() for t in key.issued_tokens],
-    }
-    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-
-    nonce = os.urandom(12)
-    ct = AESGCM(master).encrypt(
-        nonce, json.dumps(obj).encode(), b"rpv-keyholder-state-v1"
-    )
-    state.write_bytes(nonce + ct)
-    loaded = Keystore.load(state, master)
-    assert loaded.epoch == 1 and loaded.min_creation_epoch == 0
-
-
 def test_cheap_verify_rejections_run_dummy_argon2_with_configured_params(svc, monkeypatch):
     record = register(svc.client)
     env = decode_envelope(record)
@@ -999,9 +577,6 @@ def test_cheap_verify_rejections_run_dummy_argon2_with_configured_params(svc, mo
     r = verify(svc.client, "alice", "correct horse battery staple", retired_env)
     assert r.json() == {"ok": False}
     assert len(calls) == 1 and calls[0][1] == TEST_ONLY
-
-
-# -- input hardening ----------------------------------------------------------
 
 
 def test_malformed_json_never_500(svc):
@@ -1081,72 +656,8 @@ def test_create_app_rejects_tokens_with_space_or_non_ascii(tmp_path):
             create_app(ks, api_token=API_TOKEN, admin_token=bad)
 
 
-def test_cli_serve_rejects_token_with_space(tmp_path, monkeypatch):
-    state = tmp_path / "s.bin"
-    Keystore.create(state, generate_master_key())
-    monkeypatch.setenv("ROTAPASS_MASTER_KEY", base64.b64encode(generate_master_key()).decode())
-    monkeypatch.setenv("ROTAPASS_API_TOKEN", "has a space " + "a" * 32)
-    monkeypatch.setenv("ROTAPASS_ADMIN_TOKEN", ADMIN_TOKEN)
-    assert cli_main(["serve", "--state", str(state)]) != 0
-
-
-# -- CLI retire + interprocess lock -------------------------------------------
-
-
-def test_cli_retire_and_status(tmp_path, monkeypatch, capsys):
-    master_text = base64.b64encode(generate_master_key()).decode()
-    monkeypatch.setenv("ROTAPASS_MASTER_KEY", master_text)
-    state = tmp_path / "cli-state.bin"
-    assert cli_main(["init", "--state", str(state)]) == 0
-    assert cli_main(["rotate", "--state", str(state)]) == 0
-    capsys.readouterr()
-    assert cli_main(["retire", "--state", str(state), "--before-epoch", "1"]) == 0
-    out = capsys.readouterr().out
-    assert "epoch: 1" in out and "min_creation_epoch: 1" in out
-    assert cli_main(["status", "--state", str(state)]) == 0
-    assert "min_creation_epoch: 1" in capsys.readouterr().out
-    assert cli_main(["retire", "--state", str(state), "--before-epoch", "0"]) != 0
-    assert cli_main(["retire", "--state", str(state), "--before-epoch", "2"]) != 0
-    ks = Keystore.load(state, decode_master_key(master_text))
-    assert ks.epoch == 1 and ks.min_creation_epoch == 1
-
-
-def test_state_lock_refuses_second_holder(tmp_path, monkeypatch):
-    master = generate_master_key()
-    state = tmp_path / "state.bin"
-    Keystore.create(state, master)
-    lock_path = Path(str(state) + ".lock")
-    with acquire_state_lock(state):
-        assert lock_path.exists()
-        with pytest.raises(KeystoreError, match="locked"):
-            acquire_state_lock(state)
-        monkeypatch.setenv("ROTAPASS_MASTER_KEY", base64.b64encode(master).decode())
-        # Offline mutating commands refuse while the lock is held.
-        assert cli_main(["rotate", "--state", str(state)]) != 0
-        assert cli_main(["retire", "--state", str(state), "--before-epoch", "0"]) != 0
-        assert cli_main(["init", "--state", str(state)]) != 0
-    # After release the lock can be taken again and commands work.
-    with acquire_state_lock(state):
-        pass
-    assert cli_main(["rotate", "--state", str(state)]) == 0
-    assert Keystore.load(state, master).epoch == 1
-
-
-# -- Argon2 parameter floor and creation-vs-envelope epoch (checker Shrike) --
-
-
-@pytest.mark.parametrize("m,p", [(8, 8), (15, 2), (31, 4), (63, 8)])
-def test_envelope_params_below_argon2_lane_minimum_fail_closed(svc, m, p):
-    # Argon2 needs >= 8 KiB per lane; such an envelope must give ok:false, not 500.
-    text = _to_env_string(_raw_envelope(m=m, t=1, p=p))
-    with pytest.raises(ValueError):
-        decode_envelope(text)
-    r = verify(svc.client, "alice", "pw", text)
-    assert r.status_code == 200 and r.json() == {"ok": False}
-
-
 def test_create_app_rejects_unusable_argon_params(tmp_path):
-    from rotapass.hashing import Argon2Params
+    from rotapass.crypto.hashing import Argon2Params
 
     with pytest.raises(ValueError):
         make_service(tmp_path, params=Argon2Params(time_cost=1, memory_kib=8, parallelism=8))
@@ -1185,36 +696,8 @@ def test_register_snapshot_taken_after_hashing(svc, monkeypatch):
     assert verify(svc.client, "alice", "alice-password", rec).json() == {"ok": True}
 
 
-def _rotate_and_retire_once(svc):
-    state = {"done": False}
-
-    def fire():
-        if not state["done"]:
-            state["done"] = True
-            svc.ks.rotate()
-            svc.ks.retire(svc.ks.snapshot().epoch)
-
-    return fire
-
-
-def _hook_argon(monkeypatch, call_index, action):
-    import rotapass.service.app as app_mod
-
-    real = app_mod.argon2id_hash
-    calls = {"n": 0}
-
-    def hooked(*a, **k):
-        out = real(*a, **k)
-        calls["n"] += 1
-        if calls["n"] == call_index:
-            action()
-        return out
-
-    monkeypatch.setattr(app_mod, "argon2id_hash", hooked)
-
-
 def test_params_refresh_respects_retire_during_fresh_hash(tmp_path, monkeypatch):
-    from rotapass.hashing import Argon2Params
+    from rotapass.crypto.hashing import Argon2Params
 
     old = make_service(tmp_path, name="s.bin", params=Argon2Params(1, 64, 1))
     rec = register(old.client, "alice", "alice-password")
@@ -1274,15 +757,6 @@ def test_rekey_batch_redone_when_retire_lands_mid_batch(svc, monkeypatch):
     assert body == {"records": recs, "failed": [0, 1]}
 
 
-@pytest.mark.parametrize("bad", [(1, 64.0, 1), (1.0, 64, 1), (1, 64, True), ("1", 64, 1)])
-def test_params_acceptable_requires_ints(bad):
-    from rotapass.hashing import Argon2Params
-    from rotapass.service.envelope import params_acceptable
-
-    t, m, p = bad
-    assert params_acceptable(Argon2Params(time_cost=t, memory_kib=m, parallelism=p)) is False
-
-
 def test_verify_never_says_ok_with_a_dead_record(svc, monkeypatch):
     # Retire lands after every mint attempt: refresh cannot succeed, and the
     # stored record is below the floor, so the answer must be 503 (retry), not ok.
@@ -1318,19 +792,13 @@ def test_verify_ok_without_refresh_when_record_still_live(svc, monkeypatch):
     assert r.status_code == 200 and r.json() == {"ok": True}
 
 
-def test_params_acceptable_rejects_non_params():
-    from rotapass.service.envelope import params_acceptable
-
-    assert params_acceptable(None) is False
-
-
 def test_verify_limiter_busy_on_params_refresh_with_dead_record(tmp_path, monkeypatch, caplog):
     # Params differ, the fresh-salt hash finds the limiter busy, and a retire
     # landed during the first hash: clean 503, and no ERROR log.
     import logging
 
     import rotapass.service.app as app_mod
-    from rotapass.hashing import Argon2Params
+    from rotapass.crypto.hashing import Argon2Params
 
     old = make_service(tmp_path, name="s.bin", params=Argon2Params(1, 64, 1))
     rec = register(old.client, "alice", "alice-password")  # creation 0

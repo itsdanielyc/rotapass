@@ -23,8 +23,8 @@ import struct
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from ..hashing import Argon2Params
-from ..mrcv import ModuleRCV
+from ..crypto.hashing import Argon2Params
+from ..crypto.mrcv import ModuleRCV
 
 __all__ = [
     "ENVELOPE_PREFIX",
