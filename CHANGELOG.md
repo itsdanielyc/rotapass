@@ -24,8 +24,12 @@ change the stored record format.
   `retire` and `change-master-key` (HTTP or CLI) appends one HMAC-chained
   event recording the resulting epoch/floor and path, with the head
   recorded in the encrypted state file so truncation is detected.
-  Read it with `rotapass log [--verify]`, the one-line `log:` summary in
-  `rotapass status`, or admin-only `GET /v1/events`.
+  Torn final lines are repaired on the next append (with `gap` events
+  for lost slots), and `change-master-key` verifies the old chain
+  before re-MACing it and keeps a `<state>.log.bak-<timestamp>` backup
+  next to the state backup. Read it with `rotapass log [--verify]`, the
+  one-line `log:` summary in `rotapass status`, or admin-only
+  `GET /v1/events`.
 - `rotapass change-master-key`: re-encrypts the state file under a new
   master key (backup kept under the old key); records are unaffected.
 - `ROTAPASS_MASTER_KEY_COMMAND`: fetch the master key from a secret

@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
 import json
 import logging
 import os
@@ -400,6 +401,22 @@ def atomic_write(path: Path, data: bytes) -> None:
     _fsync_dir(directory)
 
 
+@dataclass(frozen=True)
+class _LogHeadCache:
+    """A log head already mac-verified by this process: ``seq``/``mac`` of
+    the last verified line, its byte span, and the file's mtime then.
+    Trust is reused only while the file has not shrunk, the head line is
+    byte-identical, and (at the same size) the mtime is unchanged; the
+    lines after it are mac-verified on each use."""
+
+    seq: int
+    mac: str
+    line_start: int
+    offset: int
+    line_hash: str
+    mtime_ns: int
+
+
 class Keystore:
     """Thread-safe holder of the current ModuleRCV key + public tokens.
 
@@ -438,6 +455,7 @@ class Keystore:
             raise KeystoreError("state file log_mac is invalid")
         self._log_seq = log_seq
         self._log_mac = log_mac
+        self._log_cache: _LogHeadCache | None = None
         try:
             scheme = ModuleRCV.resume(epoch, bytes(s), tuple(tokens))
         except ValueError as exc:
@@ -499,15 +517,11 @@ class Keystore:
         except OSError as exc:
             raise KeystoreError(f"cannot inspect key-change log {log_path}: {exc.strerror or exc}") from exc
         if stale_log:
-            raise KeystoreError(f"key-change log already exists: {log_path}")
+            raise KeystoreError(f"stray key-change log {log_path} already exists; move it aside and retry")
         scheme = ModuleRCV()
         key = scheme.keygen()
         ks = cls(path, master_key, key.epoch, key.s, tuple(key.issued_tokens))
-        lines = audit.plan_append(
-            log_path,
-            master_key,
-            expected_seq=0,
-            expected_mac=audit.ZERO_MAC_HEX,
+        lines = ks._plan_log_lines(
             event="init",
             epoch=key.epoch,
             min_creation_epoch=0,
@@ -650,18 +664,166 @@ class Keystore:
     def log_path(self) -> Path:
         return audit.log_path_for(self._path)
 
+    def _set_log_cache(self, seq: int, mac: str) -> None:
+        try:
+            span = audit.last_line_span(self.log_path)
+            if span is None:
+                if seq == 0:
+                    empty_hash = hashlib.sha256(b"").hexdigest()
+                    self._log_cache = _LogHeadCache(0, audit.ZERO_MAC_HEX, 0, 0, empty_hash, 0)
+                    return
+                self._log_cache = None
+                return
+            line_start, size = span
+            with open(self.log_path, "rb") as f:
+                f.seek(line_start)
+                line = f.read(size - line_start)
+            mtime_ns = self.log_path.stat().st_mtime_ns
+        except OSError:
+            self._log_cache = None
+            return
+        self._log_cache = _LogHeadCache(
+            seq, mac, line_start, size, hashlib.sha256(line).hexdigest(), mtime_ns
+        )
+
+    def _valid_log_cache(self) -> _LogHeadCache | None:
+        """The cached verified head, if the file still matches it: not
+        shrunk, head line byte-identical, and at the same size the mtime
+        unchanged (so a same-size rewrite of earlier lines re-verifies
+        from scratch on next use)."""
+        cache = self._log_cache
+        if cache is None:
+            return None
+        try:
+            st = self.log_path.stat()
+        except FileNotFoundError:
+            return cache if cache.seq == 0 and cache.offset == 0 else None
+        except OSError:
+            return None
+        if st.st_size < cache.offset:
+            return None
+        if st.st_size == cache.offset and st.st_mtime_ns != cache.mtime_ns:
+            return None
+        try:
+            with open(self.log_path, "rb") as f:
+                f.seek(cache.line_start)
+                line = f.read(cache.offset - cache.line_start)
+        except OSError:
+            return None
+        if hashlib.sha256(line).hexdigest() != cache.line_hash:
+            return None
+        return cache
+
+    def _known_log_tail(self) -> tuple[int, str, int] | None:
+        """Cached ``(seq, mac, offset)`` for planning, only when the log
+        file is exactly at the cached verified head."""
+        cache = self._valid_log_cache()
+        if cache is None:
+            return None
+        try:
+            if self.log_path.stat().st_size != cache.offset:
+                return None
+        except OSError:
+            return None
+        return (cache.seq, cache.mac, cache.offset)
+
+    def _verify_full_locked(self) -> tuple[list[dict[str, Any]], str | None]:
+        """Full-chain verification (caller holds the lock); a chain that
+        verifies refreshes the in-memory verified head."""
+        try:
+            events = audit.read_events(self.log_path)
+        except audit.AuditError as exc:
+            return [], str(exc)
+        try:
+            audit.verify_chain(events, self._master)
+        except audit.AuditError as exc:
+            return events, str(exc)
+        if events:
+            self._set_log_cache(int(events[-1]["seq"]), str(events[-1]["mac"]))
+        else:
+            self._set_log_cache(0, audit.ZERO_MAC_HEX)
+        total_mac = str(events[-1]["mac"]) if events else audit.ZERO_MAC_HEX
+        return events, audit.head_reason_for(len(events), total_mac, self._log_seq, self._log_mac)
+
     def verify_key_change_log(self) -> tuple[list[dict[str, Any]], str | None]:
         """``(events, reason)`` for the whole log; ``reason`` is None iff
         the mac chain verifies and its head matches this state."""
         with self._lock:
-            return audit.load_and_verify(self.log_path, self._master, self._log_seq, self._log_mac)
+            return self._verify_full_locked()
 
     def events_after(self, after: int, limit: int) -> tuple[list[dict[str, Any]], bool]:
         """Events with ``seq > after`` (at most ``limit``) and whether the
-        whole log verifies against this state (chain + head)."""
+        whole log verifies against this state (chain + head).  Lines up
+        to the in-memory verified head are not re-mac'd; only lines
+        after it are, re-verifying from scratch when the file shrank or
+        the head line changed."""
         with self._lock:
-            events, reason = audit.load_and_verify(self.log_path, self._master, self._log_seq, self._log_mac)
+            cache = self._valid_log_cache()
+            if cache is not None and after >= cache.seq:
+                try:
+                    new_events = audit.read_events_from(self.log_path, cache.offset, cache.seq + 1)
+                except audit.AuditError:
+                    return [], False
+                try:
+                    audit.verify_segment(new_events, self._master, cache.mac)
+                except audit.AuditError:
+                    return [e for e in new_events if int(e["seq"]) > after][:limit], False
+                if new_events:
+                    self._set_log_cache(int(new_events[-1]["seq"]), str(new_events[-1]["mac"]))
+                total_mac = str(new_events[-1]["mac"]) if new_events else cache.mac
+                reason = audit.head_reason_for(
+                    cache.seq + len(new_events), total_mac, self._log_seq, self._log_mac
+                )
+                return [e for e in new_events if int(e["seq"]) > after][:limit], reason is None
+            if cache is not None and cache.seq > 0:
+                # Requested range starts inside the verified prefix: parse
+                # the file (no mac work for the prefix, whose identity is
+                # pinned by the cached head seq/mac) and mac-check only
+                # the lines after the cached head.
+                try:
+                    all_events = audit.read_events(self.log_path)
+                except audit.AuditError:
+                    return [], False
+                if len(all_events) >= cache.seq and str(all_events[cache.seq - 1]["mac"]) == cache.mac:
+                    tail = all_events[cache.seq :]
+                    try:
+                        audit.verify_segment(tail, self._master, cache.mac)
+                    except audit.AuditError:
+                        return [e for e in all_events if int(e["seq"]) > after][:limit], False
+                    if tail:
+                        self._set_log_cache(int(tail[-1]["seq"]), str(tail[-1]["mac"]))
+                    total_mac = str(all_events[-1]["mac"]) if all_events else cache.mac
+                    reason = audit.head_reason_for(len(all_events), total_mac, self._log_seq, self._log_mac)
+                    return [e for e in all_events if int(e["seq"]) > after][:limit], reason is None
+            events, reason = self._verify_full_locked()
             return [e for e in events if int(e["seq"]) > after][:limit], reason is None
+
+    def _plan_log_lines(
+        self,
+        *,
+        event: str,
+        epoch: int,
+        min_creation_epoch: int,
+        via: str,
+        gap_epoch: int,
+        gap_min_creation_epoch: int,
+    ) -> list[dict[str, Any]]:
+        try:
+            return audit.plan_append(
+                self.log_path,
+                self._master,
+                expected_seq=self._log_seq,
+                expected_mac=self._log_mac,
+                event=event,
+                epoch=epoch,
+                min_creation_epoch=min_creation_epoch,
+                via=via,
+                gap_epoch=gap_epoch,
+                gap_min_creation_epoch=gap_min_creation_epoch,
+                known_tail=self._known_log_tail(),
+            )
+        except audit.AuditError as exc:
+            raise KeystoreError(str(exc)) from exc
 
     def _append_planned(self, lines: list[dict[str, Any]]) -> None:
         """Append planned lines after their state change persisted.
@@ -669,7 +831,9 @@ class Keystore:
         A failure here never fails the (already persisted) operation:
         it is logged, and the next successful append first writes a
         ``gap`` event for the missing sequence slot(s) (see
-        :func:`audit.plan_append`)."""
+        :func:`audit.plan_append`).  The in-memory verified head is left
+        where it was: appended lines are verified as a segment on the
+        next read, chaining from that head."""
         try:
             audit.append_events(self.log_path, lines)
         except Exception:
@@ -702,11 +866,7 @@ class Keystore:
             old = self._snapshot
             new_key = self._scheme.keygen()
             try:
-                lines = audit.plan_append(
-                    self.log_path,
-                    self._master,
-                    expected_seq=self._log_seq,
-                    expected_mac=self._log_mac,
+                lines = self._plan_log_lines(
                     event="rotate",
                     epoch=new_key.epoch,
                     min_creation_epoch=old.min_creation_epoch,
@@ -756,11 +916,7 @@ class Keystore:
                 raise KeystoreError("min_creation_epoch can never decrease")
             if before_epoch == old.min_creation_epoch:
                 return old
-            lines = audit.plan_append(
-                self.log_path,
-                self._master,
-                expected_seq=self._log_seq,
-                expected_mac=self._log_mac,
+            lines = self._plan_log_lines(
                 event="retire",
                 epoch=old.key.epoch,
                 min_creation_epoch=before_epoch,
@@ -794,34 +950,39 @@ def _which_key_opens(path: Path, old_master_key: bytes, new_master_key: bytes) -
     return "state file does not open with either key"
 
 
-def change_master_key(path: Path, old_master_key: bytes, new_master_key: bytes) -> Path:
+def change_master_key(path: Path, old_master_key: bytes, new_master_key: bytes) -> tuple[Path, Path | None]:
     """Re-encrypt the state file at ``path`` under ``new_master_key``.
 
     The caller must hold the state lock.  The epoch, secret, tokens, and
     retirement floor are unchanged, so every stored record keeps working.
-    Before the file is replaced, a copy of the old file (still encrypted
-    under the old key) is written atomically next to it as
-    ``<state>.bak-<UTC timestamp>``; that backup path is returned.  The
-    persist and the verifying load (which must hold the same snapshot)
-    run in one protected block: any exception after the backup triggers
-    a restore of the old bytes, after which KeystoreError/OSError are
-    re-raised wrapped with the backup path, a KeyboardInterrupt is
-    re-raised with a ``backup_path`` attribute for the CLI, and any other
-    exception is re-raised unchanged.  If the restore itself fails, the
-    KeystoreError says which key the state file opens with now (found by
-    trying both) and names the backup under the OLD key.
+    Before anything is replaced, a copy of the old state file (still
+    encrypted under the old key) is written atomically next to it as
+    ``<state>.bak-<UTC timestamp>`` and, when a log exists, the old log
+    as ``<state>.log.bak-<same timestamp>``; both paths are returned
+    (the log backup is ``None`` when there was no log).  The persist and
+    the verifying load (which must hold the same snapshot) run in one
+    protected block: any caught exception after the backups triggers a
+    restore of the old bytes (state and log), after which
+    KeystoreError/OSError are re-raised wrapped with the backup paths, a
+    KeyboardInterrupt is re-raised with a ``backup_path`` attribute for
+    the CLI, and any other exception is re-raised unchanged.  If the
+    restore itself fails, the KeystoreError says which key the state
+    file opens with now (found by trying both) and names the backups
+    under the OLD key.  A crash (not a caught failure) between the log
+    rewrite and the state replace can still leave old-key state with a
+    new-key log; recover by restoring both ``.bak`` files together
+    under the old key.
 
-    The key-change log is re-keyed as part of the same operation, before
-    the state file is replaced: every existing line is re-MACed under a
-    log key derived from the NEW master key (same seq/time/event/epoch/
-    floor/via content), any ``gap`` lines owed for earlier failed appends
-    and the ``change-master-key`` event itself are added, and the log is
-    rewritten atomically.  The new state file then records the new log
-    head.  If anything afterwards fails and the old state is restored,
-    the original log bytes are restored too.  (A reader racing this
-    operation under the state lock could momentarily see the re-MACed
-    log before the state file catches up; the lock is held throughout,
-    and a failure restores both files.)
+    The existing log chain is first verified under the OLD master key
+    (and its head against the state, allowing a cleanly truncated tail
+    to gap-fill); if it does not verify, nothing is changed — no
+    backups, no rewrite.  Only then is the log re-keyed as part of the
+    same operation, before the state file is replaced: every existing
+    line is re-MACed under a log key derived from the NEW master key
+    (same seq/time/event/epoch/floor/via content), any ``gap`` lines
+    owed for earlier failed appends and the ``change-master-key``
+    event itself are added, and the log is rewritten atomically.  The
+    new state file then records the new log head.
     """
     path = Path(path)
     if len(new_master_key) != _MASTER_KEY_LEN:
@@ -841,19 +1002,35 @@ def change_master_key(path: Path, old_master_key: bytes, new_master_key: bytes) 
         old_log_bytes = None
     except OSError as exc:
         raise KeystoreError(f"cannot read key-change log {log_path}: {exc.strerror or exc}") from exc
+    # Verify the existing chain under the OLD key before touching
+    # anything: a tampered log must never be laundered by re-MACing it
+    # under the new key.  A cleanly truncated tail is allowed here and
+    # gap-filled below.
+    try:
+        existing = audit.read_events(log_path)
+        audit.verify_existing_chain(existing, old_master_key, ks.log_seq, ks.log_mac)
+    except audit.AuditError as exc:
+        raise KeystoreError(f"cannot change master key: key-change log does not verify: {exc}") from exc
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    backup = Path(f"{path}.bak-{timestamp}")
-    suffix = 1
-    while backup.exists():
-        backup = Path(f"{path}.bak-{timestamp}-{suffix}")
+    suffix = 0
+    while True:
+        backup = Path(f"{path}.bak-{timestamp}") if suffix == 0 else Path(f"{path}.bak-{timestamp}-{suffix}")
+        log_backup = (
+            Path(f"{path}.log.bak-{timestamp}")
+            if suffix == 0
+            else Path(f"{path}.log.bak-{timestamp}-{suffix}")
+        )
+        if not backup.exists() and not log_backup.exists():
+            break
         suffix += 1
+    backup_note = f"backup under the OLD key at {backup}"
+    if old_log_bytes is not None:
+        backup_note += f"; log backup at {log_backup}"
     atomic_write(backup, old_bytes)
     log_rewritten = False
     try:
-        try:
-            existing = audit.read_events(log_path)
-        except audit.AuditError as exc:
-            raise KeystoreError(f"cannot read key-change log: {exc}") from exc
+        if old_log_bytes is not None:
+            atomic_write(log_backup, old_log_bytes)
         contents: list[dict[str, Any]] = [
             {name: value for name, value in event.items() if name != "mac"} for event in existing
         ]
@@ -910,9 +1087,7 @@ def change_master_key(path: Path, old_master_key: bytes, new_master_key: bytes) 
             atomic_write(path, old_bytes)
         except BaseException as restore_exc:
             where = _which_key_opens(path, old_master_key, new_master_key)
-            raise KeystoreError(
-                f"cannot change master key: {exc!r}; {where}; backup under the OLD key at {backup}"
-            ) from restore_exc
+            raise KeystoreError(f"cannot change master key: {exc!r}; {where}; {backup_note}") from restore_exc
         if log_rewritten:
             # The old state is back in place; put the original log back too.
             try:
@@ -923,15 +1098,14 @@ def change_master_key(path: Path, old_master_key: bytes, new_master_key: bytes) 
             except BaseException as log_restore_exc:
                 raise KeystoreError(
                     f"cannot change master key: {exc!r}; previous state restored but the "
-                    f"key-change log could not be restored; backup under the OLD key at {backup}"
+                    f"key-change log could not be restored; {backup_note}"
                 ) from log_restore_exc
         if isinstance(exc, KeyboardInterrupt):
             exc.backup_path = backup  # type: ignore[attr-defined]
             raise
         if isinstance(exc, (KeystoreError, OSError, audit.AuditError)):
             raise KeystoreError(
-                f"cannot change master key: {exc}; previous state restored; "
-                f"backup under the OLD key at {backup}"
+                f"cannot change master key: {exc}; previous state restored; {backup_note}"
             ) from exc
         raise
-    return backup
+    return backup, log_backup if old_log_bytes is not None else None

@@ -212,6 +212,8 @@ def main(argv: list[str] | None = None) -> int:
             ks = _load_keystore(args.state)
             events, reason = ks.verify_key_change_log()
             _print_events(events)
+            if reason is not None and not args.verify:
+                print(f"warning: key-change log does not verify: {reason}")
             if args.verify and reason is not None:
                 print(f"error: {reason}", file=sys.stderr)
                 return 2
@@ -236,13 +238,15 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "change-master-key":
             with acquire_state_lock(args.state):
-                backup = change_master_key(
+                backup, log_backup = change_master_key(
                     args.state,
                     load_master_key_from_env(),
                     load_new_master_key_from_env(),
                 )
             print(f"master key changed: {args.state}")
             print(f"backup: {backup}")
+            if log_backup is not None:
+                print(f"log backup: {log_backup}")
             return 0
 
         if args.command == "serve":
@@ -289,11 +293,15 @@ def main(argv: list[str] | None = None) -> int:
                     except OSError:
                         interrupted_backup = sorted(candidates)[-1]
             if interrupted_backup is not None:
-                print(
+                message = (
                     f"error: interrupted while changing master key; "
-                    f"backup under the OLD key at {interrupted_backup}",
-                    file=sys.stderr,
+                    f"backup under the OLD key at {interrupted_backup}"
                 )
+                stamp = interrupted_backup.name.removeprefix(f"{args.state.name}.bak-")
+                log_candidate = args.state.parent / f"{args.state.name}.log.bak-{stamp}"
+                if interrupted_backup.name.startswith(f"{args.state.name}.bak-") and log_candidate.exists():
+                    message += f"; log backup at {log_candidate}"
+                print(message, file=sys.stderr)
             else:
                 print("error: interrupted while changing master key", file=sys.stderr)
             return 2

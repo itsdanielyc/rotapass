@@ -193,10 +193,13 @@ them — poll with `after` set to the last `seq` seen. Each event is
 `{"seq", "time", "event", "epoch", "min_creation_epoch", "via", "mac"}`:
 `event` is `init`/`rotate`/`retire`/`change-master-key`/`gap` (a `gap`
 fills a sequence slot whose original log write failed after its state
-change had persisted), and `via` is `http` or `cli`. `verified` is true
-only if the whole log's HMAC chain verifies under the master key and its
-last `seq`/`mac` match the state file, so a tampered or truncated log
-reports `false` rather than failing the request. Events contain no
+change had persisted; a gap records only that events were lost, with
+the epoch/floor current when it was written), and `via` is `http` or
+`cli`. `verified` is true only if the log's HMAC chain verifies under
+the master key and its last `seq`/`mac` match the state file (a
+long-lived service mac-checks only lines newer than its already-verified
+head), so a tampered or truncated log reports `false` rather than
+failing the request. Events contain no
 secrets, tokens or user data. The offline equivalent is
 `rotapass log --state … --verify`. See `docs/keyholder.md`
 ("Key-change log") for the exact `mac` construction.

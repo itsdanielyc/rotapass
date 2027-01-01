@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import base64
+import hmac
 import json
 import logging
 import os
 from datetime import datetime, timezone
 
 import pytest
+from starlette.testclient import TestClient
 
+from rotapass.crypto.hashing import TEST_ONLY
 from rotapass.service import audit
+from rotapass.service.app import create_app
 from rotapass.service.cli import main as cli_main
-from rotapass.service.keystore import Keystore, change_master_key, generate_master_key
+from rotapass.service.keystore import Keystore, KeystoreError, change_master_key, generate_master_key
 
 from ..conftest import ADMIN_HEADERS, ADMIN_TOKEN, API_HEADERS, API_TOKEN, register
 
@@ -40,6 +44,37 @@ def _tamper_field(state, index, field, value):
     events = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
     events[index][field] = value
     path.write_text("".join(json.dumps(e, separators=(",", ":")) + "\n" for e in events), encoding="utf-8")
+
+
+def _craft_event(seq, prev_mac, master, *, event="rotate", epoch=0, floor=0, via="cli"):
+    fields = {
+        "seq": seq,
+        "time": "2027-01-01T00:00:00.000000Z",
+        "event": event,
+        "epoch": epoch,
+        "min_creation_epoch": floor,
+        "via": via,
+    }
+    canonical = json.dumps(fields, sort_keys=True, separators=(",", ":")).encode()
+    mac = hmac.new(audit.derive_log_key(master), canonical + bytes.fromhex(prev_mac), "sha256").hexdigest()
+    return {**fields, "mac": mac}
+
+
+def _write_state(path, master, key, *, log_seq=None, log_mac=None):
+    obj = {
+        "format": 1,
+        "epoch": key.epoch,
+        "s": base64.b64encode(key.s).decode(),
+        "tokens": [base64.b64encode(t).decode() for t in key.issued_tokens],
+    }
+    if log_seq is not None:
+        obj["log_seq"] = log_seq
+        obj["log_mac"] = log_mac
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    nonce = os.urandom(12)
+    ct = AESGCM(master).encrypt(nonce, json.dumps(obj).encode(), b"rpv-keyholder-state-v1")
+    path.write_bytes(nonce + ct)
 
 
 def _set_master_env(monkeypatch, master):
@@ -302,3 +337,234 @@ def test_old_state_without_log_fields_loads_as_no_log_yet(tmp_path):
     assert [(e["seq"], e["event"]) for e in events] == [(1, "rotate")]
     _events, reason = _verified(state, master)
     assert reason is None
+
+
+def test_torn_partial_tail_is_repaired_then_gap_filled(tmp_path):
+    master = generate_master_key()
+    state = tmp_path / "state.bin"
+    ks = Keystore.create(state, master)
+    ks.rotate()
+    path = audit.log_path_for(state)
+    lines = path.read_text(encoding="utf-8").splitlines()
+    # Crash mid-append of the seq-2 line: half a line, no newline.
+    path.write_text("\n".join([lines[0], lines[1][:40]]), encoding="utf-8")
+    ks.rotate()
+    events = _lines(state)
+    assert [e["event"] for e in events] == ["init", "gap", "rotate"]
+    assert [e["seq"] for e in events] == [1, 2, 3]
+    assert (events[1]["epoch"], events[1]["min_creation_epoch"]) == (1, 0)
+    assert path.read_bytes().endswith(b"\n")
+    _events, reason = _verified(state, master)
+    assert reason is None
+
+
+@pytest.mark.parametrize("complete", [False, True])
+def test_torn_only_line_is_repaired(tmp_path, complete):
+    master = generate_master_key()
+    state = tmp_path / "state.bin"
+    ks = Keystore.create(state, master)
+    path = audit.log_path_for(state)
+    raw = path.read_bytes()
+    path.write_bytes(raw[:-1] if complete else raw[:40])
+    ks.rotate()
+    events = _lines(state)
+    if complete:
+        assert [(e["seq"], e["event"]) for e in events] == [(1, "init"), (2, "rotate")]
+    else:
+        assert [(e["seq"], e["event"]) for e in events] == [(1, "gap"), (2, "rotate")]
+    _events, reason = _verified(state, master)
+    assert reason is None
+
+
+def test_torn_complete_unterminated_tail_is_terminated(tmp_path):
+    master = generate_master_key()
+    state = tmp_path / "state.bin"
+    ks = Keystore.create(state, master)
+    ks.rotate()
+    path = audit.log_path_for(state)
+    raw = path.read_bytes()
+    assert raw.endswith(b"\n")
+    path.write_bytes(raw[:-1])  # complete final line, missing its newline
+    ks.rotate()
+    events = _lines(state)
+    assert [(e["seq"], e["event"], e["epoch"]) for e in events] == [
+        (1, "init", 0),
+        (2, "rotate", 1),
+        (3, "rotate", 2),
+    ]
+    assert path.read_bytes().endswith(b"\n")
+    _events, reason = _verified(state, master)
+    assert reason is None
+
+
+@pytest.mark.parametrize("kind", ["edited", "faked"])
+def test_change_master_key_refuses_tampered_log(tmp_path, kind):
+    old, new = generate_master_key(), generate_master_key()
+    state = tmp_path / "state.bin"
+    Keystore.create(state, old).rotate()
+    path = audit.log_path_for(state)
+    if kind == "edited":
+        _tamper_field(state, 1, "epoch", 99)
+    else:
+        fake = _craft_event(3, "00" * 32, old)
+        fake["mac"] = "ab" * 32
+        with path.open("a", encoding="utf-8") as f:
+            f.write(audit.serialize_event(fake) + "\n")
+    state_before, log_before = state.read_bytes(), path.read_bytes()
+    with pytest.raises(KeystoreError) as excinfo:
+        change_master_key(state, old, new)
+    assert "\n" not in str(excinfo.value) and "does not verify" in str(excinfo.value)
+    assert state.read_bytes() == state_before
+    assert path.read_bytes() == log_before
+    assert list(tmp_path.glob("state.bin.bak-*")) == []
+    assert list(tmp_path.glob("state.bin.log.bak-*")) == []
+    assert Keystore.load(state, old).epoch == 1
+
+
+def test_change_master_key_refuses_log_longer_than_state_head(tmp_path):
+    old, new = generate_master_key(), generate_master_key()
+    state = tmp_path / "state.bin"
+    Keystore.create(state, old).rotate()
+    path = audit.log_path_for(state)
+    genuine = _craft_event(3, _lines(state)[-1]["mac"], old, epoch=1)
+    with path.open("a", encoding="utf-8") as f:
+        f.write(audit.serialize_event(genuine) + "\n")
+    _events, reason = _verified(state, old)
+    assert reason is not None and "longer" in reason
+    state_before, log_before = state.read_bytes(), path.read_bytes()
+    with pytest.raises(KeystoreError, match="longer"):
+        change_master_key(state, old, new)
+    assert state.read_bytes() == state_before and path.read_bytes() == log_before
+
+
+def test_change_master_key_refuses_seq_preserving_splice(tmp_path):
+    old, new = generate_master_key(), generate_master_key()
+    state = tmp_path / "state.bin"
+    ks = Keystore.create(state, old)
+    ks.rotate()
+    ks.rotate()
+    path = audit.log_path_for(state)
+    events = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    # Swap the chained content of lines 2 and 3 but keep seq order and macs.
+    for field in ("time", "event", "epoch", "min_creation_epoch", "via"):
+        events[1][field], events[2][field] = events[2][field], events[1][field]
+    path.write_text("".join(json.dumps(e, separators=(",", ":")) + "\n" for e in events), encoding="utf-8")
+    _events, reason = _verified(state, old)
+    assert reason is not None and "mac mismatch" in reason
+    state_before, log_before = state.read_bytes(), path.read_bytes()
+    with pytest.raises(KeystoreError, match="mac mismatch"):
+        change_master_key(state, old, new)
+    assert state.read_bytes() == state_before and path.read_bytes() == log_before
+
+
+def test_change_master_key_log_backup_restored_together_with_state(tmp_path):
+    old, new = generate_master_key(), generate_master_key()
+    state = tmp_path / "state.bin"
+    ks = Keystore.create(state, old)
+    ks.rotate()
+    before = _lines(state)
+    state_bytes, log_bytes = state.read_bytes(), audit.log_path_for(state).read_bytes()
+    state_backup, log_backup = change_master_key(state, old, new)
+    assert log_backup is not None and log_backup.read_bytes() == log_bytes
+    assert state_backup.read_bytes() == state_bytes
+    assert log_backup.name == state_backup.name.replace(".bak-", ".log.bak-", 1)
+    _events, reason = _verified(state, new)
+    assert reason is None
+    # Crash recovery: restore both backups together, old key again.
+    state.write_bytes(state_backup.read_bytes())
+    audit.log_path_for(state).write_bytes(log_backup.read_bytes())
+    events, reason = _verified(state, old)
+    assert reason is None and events == before
+    assert Keystore.load(state, old).epoch == 1
+
+
+def test_change_master_key_rollback_restores_log_on_persist_failure(tmp_path, monkeypatch):
+    old, new = generate_master_key(), generate_master_key()
+    state = tmp_path / "state.bin"
+    Keystore.create(state, old).rotate()
+    state_before = state.read_bytes()
+    log_before = audit.log_path_for(state).read_bytes()
+
+    def boom(self, *a, **kw):
+        raise OSError("injected persist failure")
+
+    monkeypatch.setattr(Keystore, "_persist", boom)
+    with pytest.raises(KeystoreError, match="previous state restored"):
+        change_master_key(state, old, new)
+    monkeypatch.undo()
+    assert state.read_bytes() == state_before
+    assert audit.log_path_for(state).read_bytes() == log_before
+    log_backups = list(tmp_path.glob("state.bin.log.bak-*"))
+    assert len(log_backups) == 1 and log_backups[0].read_bytes() == log_before
+    assert Keystore.load(state, old).epoch == 1
+
+
+def test_stray_log_beside_head0_state_is_refused(tmp_path):
+    master = generate_master_key()
+    state = tmp_path / "state.bin"
+    ks = Keystore.create(state, master)
+    ks.rotate()
+    _write_state(state, master, ks.current_key)  # pre-log format: no log head
+    loaded = Keystore.load(state, master)
+    assert loaded.log_seq == 0
+    log_before = audit.log_path_for(state).read_bytes()
+    with pytest.raises(KeystoreError, match="stray"):
+        loaded.rotate()
+    assert loaded.epoch == 1
+    assert audit.log_path_for(state).read_bytes() == log_before
+
+
+def test_events_endpoint_only_verifies_new_lines(tmp_path, monkeypatch):
+    master = generate_master_key()
+    state = tmp_path / "state.bin"
+    ks0 = Keystore.create(state, master)
+    count = 2000
+    crafted = []
+    prev_mac = audit.ZERO_MAC_HEX
+    for seq in range(1, count + 1):
+        event = _craft_event(seq, prev_mac, master)
+        crafted.append(event)
+        prev_mac = event["mac"]
+    audit.log_path_for(state).write_text(
+        "".join(audit.serialize_event(e) + "\n" for e in crafted), encoding="utf-8"
+    )
+    _write_state(state, master, ks0.current_key, log_seq=count, log_mac=prev_mac)
+    ks = Keystore.load(state, master)
+    app = create_app(ks, api_token=API_TOKEN, admin_token=ADMIN_TOKEN, argon_params=TEST_ONLY)
+    client = TestClient(app, raise_server_exceptions=False)
+    r = client.get(f"/v1/events?after={count}&limit=1", headers=ADMIN_HEADERS)
+    assert r.json() == {"events": [], "verified": True}
+
+    calls = {"n": 0}
+    real_mac = audit._mac_hex
+
+    def counting(*a, **kw):
+        calls["n"] += 1
+        return real_mac(*a, **kw)
+
+    monkeypatch.setattr(audit, "_mac_hex", counting)
+    ks.rotate()
+    calls["n"] = 0
+    r = client.get(f"/v1/events?after={count}", headers=ADMIN_HEADERS)
+    body = r.json()
+    assert body["verified"] is True
+    assert [e["seq"] for e in body["events"]] == [count + 1]
+    assert calls["n"] <= 2, calls
+    # A range starting inside the verified prefix also re-macs only the tail.
+    calls["n"] = 0
+    r = client.get("/v1/events?after=0&limit=2", headers=ADMIN_HEADERS)
+    body = r.json()
+    assert body["verified"] is True
+    assert [e["seq"] for e in body["events"]] == [1, 2]
+    assert calls["n"] <= 2, calls
+
+
+def test_cli_log_without_verify_warns(tmp_path, monkeypatch, capsys):
+    master = generate_master_key()
+    _set_master_env(monkeypatch, master)
+    state = tmp_path / "state.bin"
+    Keystore.create(state, master).rotate()
+    _tamper_field(state, 1, "epoch", 99)
+    assert cli_main(["log", "--state", str(state)]) == 0
+    out = capsys.readouterr().out
+    assert "warning" in out and "does not verify" in out
