@@ -251,7 +251,9 @@ def test_offline_rotate_while_only_replicas_run_is_picked_up(tmp_path, monkeypat
 
 
 def test_replica_check_is_at_most_one_stat_per_request(tmp_path, monkeypatch):
-    pair = _make_pair(tmp_path)
+    # A frozen clock keeps the once-per-interval content check out of the
+    # count (with the real clock a slow runner crosses the interval).
+    pair = _make_pair(tmp_path, clock=_FakeClock())
     assert pair.replica.get("/v1/health").status_code == 200  # warm up
     real_stat = os.stat
     state_text = str(pair.state)
