@@ -118,7 +118,7 @@ def test_token_roles_are_separate(svc):
 
 def test_register_then_verify_current_epoch_no_refresh(svc):
     record = register(svc.client)
-    assert record.startswith("rpv1.")
+    assert record.startswith("rpv2.")
     env = decode_envelope(record)
     assert env.epoch == 0 and env.params == TEST_ONLY and len(env.salt) == 16
     r = verify(svc.client, "alice", "correct horse battery staple", record)

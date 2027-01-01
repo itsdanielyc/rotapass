@@ -1,4 +1,4 @@
-"""Tests for rotapass.service.envelope (the `rpv1.` record string format)."""
+"""Tests for rotapass.service.envelope (the `rpv2.` record string format)."""
 
 from __future__ import annotations
 
@@ -17,11 +17,11 @@ from rotapass.service.envelope import (
 from ..conftest import register, rotate, verify
 
 SALT = bytes(range(16))
-RECORD = b"\x01" + b"\x00" * 8 + b"record-body"
+RECORD = b"\x02" + b"\x00" * 8 + b"record-body"
 
 
 def _raw_envelope(**over):
-    fields = dict(fmt=1, epoch=0, m=64, t=1, p=1, salt=SALT, record=RECORD)
+    fields = dict(fmt=2, epoch=0, m=64, t=1, p=1, salt=SALT, record=RECORD)
     fields.update(over)
     return (
         struct.pack(
@@ -32,12 +32,12 @@ def _raw_envelope(**over):
 
 
 def _to_env_string(raw: bytes) -> str:
-    return "rpv1." + base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+    return "rpv2." + base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
 
 
 def test_envelope_round_trip():
     text = encode_envelope(7, TEST_ONLY, SALT, RECORD)
-    assert text.startswith("rpv1.") and "=" not in text
+    assert text.startswith("rpv2.") and "=" not in text
     env = decode_envelope(text)
     assert env.epoch == 7
     assert env.params == TEST_ONLY
@@ -48,7 +48,8 @@ def test_envelope_round_trip():
 @pytest.mark.parametrize(
     "raw",
     [
-        _raw_envelope(fmt=2),
+        _raw_envelope(fmt=1),  # the v1 envelope format is rejected
+        _raw_envelope(fmt=3),
         _raw_envelope(fmt=0),
         _raw_envelope(m=0),
         _raw_envelope(m=1),
@@ -72,9 +73,10 @@ def test_envelope_decode_rejects_bad_fields(raw):
     "text",
     [
         "",
-        "rpv1.",
-        "rpv1.!!!",
-        "rpv1.AQID",  # too short
+        "rpv2.",
+        "rpv2.!!!",
+        "rpv2.AQID",  # too short
+        "rpv1." + _to_env_string(_raw_envelope())[5:],  # v1 prefix rejected
         "v1." + _to_env_string(_raw_envelope())[5:],
         _to_env_string(_raw_envelope()) + "=",  # padding not allowed
         _to_env_string(_raw_envelope()) + " ",  # whitespace

@@ -2,10 +2,10 @@
 
 Layout of the decoded bytes (all integers big-endian)::
 
-    format byte 0x01 || current epoch (8 B) || Argon2 m_kib (4 B) ||
+    format byte 0x02 || current epoch (8 B) || Argon2 m_kib (4 B) ||
     Argon2 t (2 B) || Argon2 p (1 B) || salt (16 B) || ModuleRCV record
 
-The string form is ``"rpv1."`` + base64url without padding.  The epoch
+The string form is ``"rpv2."`` + base64url without padding.  The epoch
 field records which epoch the enclosed record has been brought up to, so
 the service can apply the remaining public tokens keylessly; tampering
 with any field makes verification fail (or the envelope unparsable).
@@ -37,10 +37,10 @@ __all__ = [
     "apply_tokens_to_envelopes",
 ]
 
-ENVELOPE_PREFIX = "rpv1."
+ENVELOPE_PREFIX = "rpv2."
 SALT_LEN = 16
 
-_FORMAT = 1
+_FORMAT = 2
 _HEADER = struct.Struct(">BQIHB16s")  # 32 bytes
 assert _HEADER.size == 32
 
@@ -107,7 +107,7 @@ def decode_envelope(text: str) -> Envelope:
     if not isinstance(text, str):
         raise ValueError("envelope must be a string")
     if not text.startswith(ENVELOPE_PREFIX):
-        raise ValueError("missing rpv1. prefix")
+        raise ValueError("missing rpv2. prefix")
     payload = text[len(ENVELOPE_PREFIX) :]
     if not payload or "=" in payload or any(c.isspace() for c in payload):
         raise ValueError("malformed base64url payload")
@@ -138,7 +138,7 @@ def decode_envelope(text: str) -> Envelope:
 
 def record_creation_epoch(record: bytes) -> int | None:
     """Creation epoch ``c`` from a ModuleRCV record header, else None."""
-    if len(record) < 9 or record[0] != 1:
+    if len(record) < 9 or record[0] != 2:
         return None
     return int.from_bytes(record[1:9], "big")
 

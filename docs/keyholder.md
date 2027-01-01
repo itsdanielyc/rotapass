@@ -110,7 +110,8 @@ steps, in this order:
    public tokens and then recreates it, keylessly from the password's
    point of view, as a fresh record *created at the current epoch* —
    `/v1/apply` alone is not enough, because it leaves the creation
-   epoch unchanged. Rekey also resets the accumulated update noise.
+   epoch unchanged. Rekey also resets the accumulated update noise
+   (subject to the 16-rotation age limit below).
 3. **Retire the old creation epochs.** Only once the rekey pass has
    finished (no `failed` entries left unaccounted for), call
    `POST /v1/retire {"before_epoch": <new epoch>}` with the admin token
@@ -118,6 +119,21 @@ steps, in this order:
    offline). Records created below that epoch are then rejected by
    `/v1/verify` and `/v1/rekey`. The floor can never decrease, and
    cannot exceed the current epoch.
+
+**Rekey age limit: rekey at least every 16 rotations.** Stored records
+are compressed, and each public `apply` adds a little decryption
+noise (measured std about 192k after 16 applies, against a q/4 ≈
+2.1M margin; estimated rekey/decryption failure at most 2^-64 per
+record at 16 applies — see `scripts/noise_budget.py`). A passwordless
+rekey decrypts, so it is only reliable for a record that has had at
+most **16 applies since it was created or last rekeyed/refreshed**
+(i.e. keep `current_epoch − creation_epoch ≤ 16` before rekeying).
+The routine rotate → rekey → retire sequence above does this after
+every rotation. Older records normally still verify and refresh at
+login — verification recomputes the record byte-exactly and never
+decrypts — but a passwordless rekey of one may fail (it is then
+returned unchanged and listed in `failed`); those users need a login
+refresh or a password reset instead.
 
 **Why rekey + retire make one rotation enough after a key theft.**
 Anyone holding a retired epoch-`c` secret plus the public tokens could

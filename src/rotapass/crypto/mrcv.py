@@ -7,7 +7,7 @@ plain-LWE LWEUE, which costs about 1 MB per record and whose updates are
 bi-directional (old key + token gives the new key). ModuleRCV keeps the
 same exact-recomputation shell but replaces the base scheme with a
 Module-LWE updatable encryption whose updates are key switches, so a
-record is 4,617 bytes and updates are one-way in the forward direction.
+record is 1,993 bytes and updates are one-way in the forward direction.
 
 Ring and parameters: ``R_q = Z_q[X]/(X^256+1)`` with ``q = 8380417``
 (the ML-DSA prime), module rank ``k = 5`` (dimension ``n = 1280``).
@@ -28,9 +28,18 @@ binomial errors/secrets with ``eta = 2`` as in ML-KEM (coefficients in
 ``[-2, 2]``).  Seeds are domain-separated; fresh secrets and token
 errors come from ``os.urandom(32)`` seeds that are discarded after use.
 
-Record layout: ``version (1 byte, 0x01) || creation epoch c (8 bytes BE)
-|| body``, where ``body = a (k polys) || b``, each coefficient packed
-as 3 bytes little-endian.  The creation epoch never changes under
+Record layout (version 2): ``version (1 byte, 0x02) || creation epoch
+c (8 bytes BE) || a || b``, where ``a`` (k polys) and ``b`` (1 poly)
+are stored Kyber-style compressed and bit-packed: ``Compress(x, t) =
+round(2^t * x / q) mod 2^t`` with ``t_a = 11`` bits per ``a``
+coefficient and ``t_b = 7`` bits per ``b`` coefficient (1,760 + 224
+body bytes, 1,993 bytes total).  The stored coefficients are the
+decompressed values ``Decompress(y, t) = round(q * y / 2^t)``;
+``protect`` computes the full record then compresses it, and
+``apply`` decompresses, key-switches, and compresses again, so the
+stored record is a public function of the uncompressed one (no
+security change) that only adds noise, which matters solely for
+``rekey``/decryption.  The creation epoch never changes under
 ``apply``; ``refresh`` replaces a record with a fresh one created at the
 current epoch (as in RCV).
 
@@ -52,15 +61,23 @@ determines ``alpha_ij`` (uniform in ``R_q^k``) for ``i in 0..k-1``,
 ``e_ij`` are CBD(2) from a secret seed that is never stored or derived
 from ``sigma`` -- if they were public, anyone holding ``s_old`` and the
 token could solve the exact linear system for ``s_new``.
-``beta_ij = <alpha_ij, s_new> + e_ij + B^j * s_old[i]``.  Token layout:
-``version (1 byte) || new epoch (8 bytes BE) || sigma (32 bytes) ||
-all beta_ij packed`` (11,561 bytes).  ``apply`` is deterministic and
-keyless: centring each ``a_i`` and splitting it into balanced base-256
+``beta_ij = <alpha_ij, s_new> + e_ij + B^j * s_old[i]``.  Token layout
+(version 2): ``version (1 byte) || new epoch (8 bytes BE) || sigma
+(32 bytes) || all beta_ij packed`` (11,561 bytes; betas are not
+compressed).  ``apply`` is deterministic and keyless: centring each
+decompressed ``a_i`` and splitting it into balanced base-256
 digits ``d_ij`` in ``[-128, 128)`` with ``a_i = sum_j d_ij B^j``, it
 sets ``a' = -sum_ij d_ij * alpha_ij`` and ``b' = b - sum_ij
 d_ij * beta_ij``, so ``b' - <a', s_new> = b - <a, s_old> - sum_ij
 d_ij * e_ij``.  Decryption (test-only, ``decrypt_bits``) rounds
-``b - <a, s>`` to the nearest of ``{0, q/2}``.
+``b - <a, s>`` to the nearest of ``{0, q/2}``.  Compression adds
+noise at protect and at every ``apply`` (plus the key-switch noise
+above), so decryption -- and therefore ``rekey``, the only operation
+that depends on it -- is reliable only for a limited number of
+applies since creation/last rekey: measured std is about 192k at 16
+applies against the q/4 ~= 2.1M margin (estimated failure at most
+2^-64 per record; see ``scripts/noise_budget.py``).  Rekey at least
+every 16 rotations; ``verify`` never decrypts and is unaffected.
 
 Backward leak, plainly: the old secret is derivable from the new
 secret plus the token, ``s_old[i] = round((beta_{i,2} -
@@ -74,10 +91,13 @@ epoch.  It is also the forward-security cost: compromise of the key
 holder at epoch ``e`` exposes every older snapshot.
 
 ``verify`` recomputes the deterministic record at the creation epoch
-``c``, applies the tokens ``c..e-1``, and compares byte for byte with
+``c``, forms its stored (compressed) form, applies the tokens
+``c..e-1`` re-compressing after each exactly as the database does
+in ``apply``, and compares byte for byte with
 ``hmac.compare_digest``; its cost grows with epochs since creation, so
 ``refresh`` at login keeps it small (and ``rekey`` resets the noise: a
-rekeyed record carries only its fresh CBD(2) error).  Verification never
+rekeyed record carries only its fresh compression and CBD(2) error).
+Verification never
 decrypts, so it does not depend on the noise accumulated by updates.
 
 Retired-secret sensitivity, plainly: protection randomness is
@@ -125,15 +145,24 @@ _BASE = 256
 _HALF = _Q // 2  # message offset floor(q/2) = 4190208
 _HALF_CENTER = (_Q - 1) // 2  # centred representatives lie in (-q/2, q/2]
 
-_VERSION = 1
-_TOKEN_VERSION = 1
+_VERSION = 2
+_TOKEN_VERSION = 2
 _HEADER_LEN = 1 + 8  # version byte || creation epoch (8 bytes BE)
 _FO_DOMAIN = b"rpv-mrcv-fo"
 
+# Stored-record compression (see the module docstring): Kyber-style
+# Compress/Decompress with _T_A bits per a coefficient and _T_B bits
+# per b coefficient, bit-packed.  Chosen by measurement (scripts/
+# noise_budget.py) as the smallest record whose decryption noise
+# after 16 applies stays below q/4 with estimated failure <= 2^-64.
+_T_A = 11
+_T_B = 7
+_A_BYTES = (_K * _N * _T_A + 7) // 8
+_B_BYTES = (_N * _T_B + 7) // 8
+
 _SECRET_COEFFS = _K * _N
 _SECRET_BYTES = _SECRET_COEFFS * 3
-_BODY_COEFFS = (_K + 1) * _N
-_BODY_BYTES = _BODY_COEFFS * 3
+_BODY_BYTES = _A_BYTES + _B_BYTES
 _RECORD_SIZE = _HEADER_LEN + _BODY_BYTES
 _TOKEN_BETAS = _K * _L * _N
 _TOKEN_SIZE = 1 + 8 + 32 + _TOKEN_BETAS * 3
@@ -189,16 +218,77 @@ def _pack_canonical(v: np.ndarray) -> bytes:
     return out.tobytes()
 
 
-def _pack_values(arr: np.ndarray) -> bytes:
-    """Pack coefficients mod q as 3 bytes little-endian each."""
-    return _pack_canonical(np.asarray(arr, dtype=np.int64).reshape(-1) % _Q)
-
-
 def _unpack_values(data: bytes, count: int) -> np.ndarray:
     if len(data) != count * 3:
         raise ValueError(f"expected {count * 3} bytes, got {len(data)}")
     a = np.frombuffer(bytes(data), dtype=np.uint8).reshape(-1, 3).astype(np.int64)
     return a[:, 0] | (a[:, 1] << 8) | (a[:, 2] << 16)
+
+
+def _compress(values: np.ndarray, t: int) -> np.ndarray:
+    """Kyber ``Compress(x, t) = round(2^t * x / q) mod 2^t`` for values
+    already in ``[0, q)``.  Exact integer form of round-half-up (no
+    ties occur: ``2^t * x / q`` is never half-integral for odd q)."""
+    v = np.asarray(values, dtype=np.int64) % _Q
+    return (((v << (t + 1)) + _Q) // (2 * _Q)) % (1 << t)
+
+
+def _decompress(values: np.ndarray, t: int) -> np.ndarray:
+    """Kyber ``Decompress(y, t) = round(q * y / 2^t)`` for ``y < 2^t``
+    (the result is then ``< q`` for the ``t`` values used here)."""
+    v = np.asarray(values, dtype=np.int64)
+    return (_Q * v + (1 << (t - 1))) >> t
+
+
+def _pack_bits(values: np.ndarray, t: int) -> bytes:
+    """Bit-pack values in ``[0, 2^t)``, ``t`` bits each, most
+    significant bit first; final-byte padding bits are zero."""
+    v = np.asarray(values, dtype=np.int64).reshape(-1)
+    if t <= 8:
+        bits = np.unpackbits(v.astype(np.uint8)).reshape(-1, 8)[:, 8 - t :]
+    elif t <= 16:
+        bits = np.unpackbits(v.astype(">u2").view(np.uint8)).reshape(-1, 16)[:, 16 - t :]
+    else:  # pragma: no cover - the record format uses t_a=11, t_b=7
+        shifts = np.arange(t - 1, -1, -1, dtype=np.int64)
+        bits = ((v[:, None] >> shifts) & 1).astype(np.uint8)
+    return np.packbits(bits.reshape(-1)).tobytes()
+
+
+def _unpack_bits(data: bytes, count: int, t: int) -> np.ndarray | None:
+    """Strict inverse of ``_pack_bits``: exact length, and any padding
+    bits past ``count * t`` must be zero.  Values are ``< 2^t`` by
+    construction.  Returns None on any non-canonical encoding."""
+    if count < 0 or t <= 0 or len(data) != (count * t + 7) // 8:
+        return None
+    bits = np.unpackbits(np.frombuffer(bytes(data), dtype=np.uint8))
+    if bits.size < count * t or bool(np.any(bits[count * t :])):
+        return None
+    bits_2d = bits[: count * t].reshape(count, t)
+    if t <= 8:
+        padded = np.zeros(count * 8, dtype=np.uint8)
+        padded.reshape(count, 8)[:, 8 - t :] = bits_2d
+        return np.packbits(padded).astype(np.int64)
+    if t <= 16:
+        padded = np.zeros(count * 16, dtype=np.uint8)
+        padded.reshape(count, 16)[:, 16 - t :] = bits_2d
+        return np.packbits(padded).view(">u2").astype(np.int64)
+    weights = 1 << np.arange(t - 1, -1, -1, dtype=np.int64)  # pragma: no cover
+    return bits_2d.astype(np.int64) @ weights  # pragma: no cover
+
+
+def _roundtrip_values(values: np.ndarray, t: int) -> np.ndarray:
+    """The stored (decompressed) form of ``values`` at ``t`` bits."""
+    return _decompress(_compress(values, t), t)
+
+
+def _pack_record_body(a: np.ndarray, b: np.ndarray) -> bytes:
+    return _pack_bits(_compress(a, _T_A), _T_A) + _pack_bits(_compress(b, _T_B), _T_B)
+
+
+def _roundtrip_arrays(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Decompressed stored form of a fresh/updated (a, b) body, exactly
+    as ``apply`` (and ``protect``) would store it."""
+    return _roundtrip_values(a, _T_A), _roundtrip_values(b, _T_B)
 
 
 def _poly_mul(a: np.ndarray, b: np.ndarray) -> np.ndarray:
@@ -727,19 +817,20 @@ def _build_record(c: int, body: bytes) -> bytes:
 
 
 def _parse_record(record: Any) -> tuple[int, np.ndarray, np.ndarray] | None:
-    """Strict parse: (creation epoch, a, b), or None if malformed."""
+    """Strict parse: (creation epoch, decompressed a, decompressed b),
+    or None if malformed (wrong length/version, or a non-canonical
+    compressed encoding)."""
     if not isinstance(record, (bytes, bytearray, memoryview)):
         return None
     rec = bytes(record)
     if len(rec) != _RECORD_SIZE or rec[0] != _VERSION:
         return None
     c = int.from_bytes(rec[1:9], "big")
-    vals = _unpack_values(rec[_HEADER_LEN:], _BODY_COEFFS)
-    if int(vals.max()) >= _Q:  # non-canonical encoding
+    a_vals = _unpack_bits(rec[_HEADER_LEN : _HEADER_LEN + _A_BYTES], _K * _N, _T_A)
+    b_vals = _unpack_bits(rec[_HEADER_LEN + _A_BYTES : _HEADER_LEN + _BODY_BYTES], _N, _T_B)
+    if a_vals is None or b_vals is None:
         return None
-    a = vals[: _K * _N].reshape(_K, _N)
-    b = vals[_K * _N :]
-    return c, a, b
+    return c, _decompress(a_vals, _T_A).reshape(_K, _N), _decompress(b_vals, _T_B)
 
 
 def _parse_record_header(record: Any) -> tuple[int, bytes] | None:
@@ -785,7 +876,7 @@ def _deterministic_body_from_m(s: np.ndarray, m_digest: bytes) -> bytes:
     any of them can recompute the body given only ``s`` and ``m``.
     """
     a, b = _deterministic_arrays_from_m(s, m_digest)
-    return _pack_canonical(a) + _pack_canonical(b)
+    return _pack_record_body(a, b)
 
 
 def _deterministic_body(s: np.ndarray, uid: bytes, x: bytes) -> bytes:
@@ -905,13 +996,18 @@ class ModuleRCV:
             "Security level is an estimate by analogy only (same q and "
             "secret distribution as ML-DSA, module rank 5, n = 1280), NOT "
             "run through the lattice estimator. "
-            "Noise grows by roughly 3,970 (std) per rotation, "
-            "accumulating as about 3,970*sqrt(t) (about 28k at 50 and "
-            "56k at 200 rotations) against a q/4 ~= 2.1 million margin, "
-            "so decryption stays correct for thousands of rotations; "
-            "verify itself does not depend on decryption, so it is "
-            "unaffected by accumulated noise, and rekey() resets the "
-            "noise (a rekeyed record carries only its fresh error)."
+            "Stored records are compressed (11 bits per a coefficient, "
+            "7 per b; 1,993 bytes), and the compression plus key-switch "
+            "noise grows to a measured std of about 192k after 16 "
+            "rotations without rekey, against a q/4 ~= 2.1 million "
+            "margin (estimated decryption failure at most 2^-64 per "
+            "record at 16 rotations; see scripts/noise_budget.py). "
+            "Rekey at least every 16 rotations: rekey() decrypts, so "
+            "it depends on the noise, while verify() recomputes "
+            "byte-exactly (re-compressing as the database does) and "
+            "does not, and login refresh() likewise resets the noise "
+            "without decrypting. A rekeyed record carries only its "
+            "fresh compression and CBD error."
         ),
     )
 
@@ -1025,7 +1121,7 @@ class ModuleRCV:
         sigma, betas, beta_spec = entry
         alpha_spec = _alpha_entry(sigma)
         a_new, b_new = _apply_with_specs(a, b, alpha_spec, beta_spec, (sigma, betas))
-        return _build_record(c, _pack_canonical(a_new) + _pack_canonical(b_new))
+        return _build_record(c, _pack_record_body(a_new, b_new))
 
     def refresh(self, key: MRCVKey, uid: bytes, x: bytes, record: bytes) -> bytes | None:
         """If ``record`` verifies, return a fresh record created at
@@ -1075,9 +1171,11 @@ class ModuleRCV:
         for epoch in range(key.epoch, c, -1):
             s_c = _derive_previous_centred(s_c, key.issued_tokens[epoch - 1])
         a_cur, b_cur = _deterministic_arrays_from_m(s_c, m_prime)
+        a_cur, b_cur = _roundtrip_arrays(a_cur, b_cur)
         for epoch in range(c, key.epoch):
             a_cur, b_cur = _apply_token_arrays(a_cur, b_cur, key.issued_tokens[epoch])
-        current = _build_record(c, _pack_canonical(a_cur) + _pack_canonical(b_cur))
+            a_cur, b_cur = _roundtrip_arrays(a_cur, b_cur)
+        current = _build_record(c, _pack_record_body(a_cur, b_cur))
         if not hmac.compare_digest(current, record):
             return None
         return _build_record(key.epoch, _deterministic_body_from_m(s_current, m_prime))
@@ -1117,7 +1215,9 @@ class ModuleRCV:
         for epoch in range(key.epoch, c, -1):
             s_c = _derive_previous_centred(s_c, key.issued_tokens[epoch - 1])
         a_cur, b_cur = _deterministic_arrays_from_m(s_c, _message_digest(uid, x))
+        a_cur, b_cur = _roundtrip_arrays(a_cur, b_cur)
         for epoch in range(c, key.epoch):
             a_cur, b_cur = _apply_token_arrays(a_cur, b_cur, key.issued_tokens[epoch])
-        current = _build_record(c, _pack_canonical(a_cur) + _pack_canonical(b_cur))
+            a_cur, b_cur = _roundtrip_arrays(a_cur, b_cur)
+        current = _build_record(c, _pack_record_body(a_cur, b_cur))
         return hmac.compare_digest(current, record)

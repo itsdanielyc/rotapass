@@ -2,8 +2,10 @@
 
 os.urandom is replaced by a seeded stream, so keys, tokens, records,
 apply results, verify answers and rekey results are fully determined.
-Their SHA-256 fingerprints were recorded from the original convolution
-implementation. Any change to an output byte, including a change that is
+Their SHA-256 fingerprints for the version-2 (compressed-record)
+format were generated from this implementation (whose fast paths are
+cross-checked against the slow reference in test_mrcv_identity.py).
+Any change to an output byte, including a change that is
 self-consistent (protect, apply and verify all wrong in the same way),
 fails here. A deliberate format change must update these values.
 """
@@ -19,11 +21,11 @@ import rotapass.crypto.mrcv as mrcv
 
 EXPECTED = {
     "keys": "f01a57a2f6ce9e17d5ccaad3e14f3cfc364081bf78d36fd9805d3f87c0220e82",
-    "tokens": "4846e59a29e47ec8812aa2de69f712e57e248378a494bb63bbab687a794bc864",
-    "records": "4331073e22fa836486f88ecbaf2bb766a76b1384d1aed45997112a302a05dbb3",
-    "apply": "ae75c9bd0470accd3736364ca066913c2121d588695226d8d5a02ba6a004fdc5",
+    "tokens": "0d46461766cca7e7201ab489f08cbb0c8105cb216e4cd0982bd2bdab0a7b0b37",
+    "records": "03fffbb065070a6fc4af7680ecffc28adb2f5f0a45d29eb4d88cb6db8f7657bc",
+    "apply": "70ee92fb9da1b56b3f2358ca2c8054704868c30e1d17def628955fe3285976aa",
     "verify": "ac330696935a06349538c667f594379a95c374970f16cda32119b619355de8c9",
-    "rekey": "eee3bd17c474a129bb4773f0eca172b3862a5b2b114b4974e6c670b8d0da8ded",
+    "rekey": "b3231c728eabffe4f9032a1743a4f6b25163726fcdfae09e0956e6e1cc6953dd",
 }
 
 

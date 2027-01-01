@@ -21,7 +21,7 @@ does not reveal the new one. Any language can call it over HTTP.
 
 ## What it gives you
 
-- **Records:** about 6.2 KB stored (4.6 KB raw) per user.
+- **Records:** 2.0 KB per user (1,993 raw bytes; 2,705 characters as stored).
 - **Rotation:** one 11.5 KB public update moves every record to the new key.
   The procedure is rotate → rekey all records → retire the old epochs, and none
   of it needs a password.
@@ -66,7 +66,7 @@ rotapass is the usable part of the research project
 That repository holds the attack on lattice updatable encryption that
 motivated it, the alternative schemes (including EpochSlots, built only from
 NIST primitives), the post-quantum oblivious hardening service (OnionPHE), the
-benchmarks and the write-ups. Stored records carry the format prefix `rpv1.`
+benchmarks and the write-ups. Stored records carry the format prefix `rpv2.`
 from that project.
 
 ## Licence
