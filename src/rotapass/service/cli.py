@@ -244,7 +244,27 @@ def main(argv: list[str] | None = None) -> int:
     except OSError as exc:
         print(f"error: {exc.strerror or exc}", file=sys.stderr)
         return 2
-    except KeyboardInterrupt:
+    except KeyboardInterrupt as exc:
+        if args.command == "change-master-key":
+            # An interrupted swap must not look like success: the state was
+            # rolled back (or never replaced) and a backup may exist.
+            interrupted_backup: Path | None = getattr(exc, "backup_path", None)
+            if interrupted_backup is None:
+                candidates = list(args.state.parent.glob(f"{args.state.name}.bak-*"))
+                if candidates:
+                    try:
+                        interrupted_backup = max(candidates, key=lambda p: p.stat().st_mtime_ns)
+                    except OSError:
+                        interrupted_backup = sorted(candidates)[-1]
+            if interrupted_backup is not None:
+                print(
+                    f"error: interrupted while changing master key; "
+                    f"backup under the OLD key at {interrupted_backup}",
+                    file=sys.stderr,
+                )
+            else:
+                print("error: interrupted while changing master key", file=sys.stderr)
+            return 2
         return 0
     return 2
 

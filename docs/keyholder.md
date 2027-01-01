@@ -212,6 +212,21 @@ export ROTAPASS_MASTER_KEY_COMMAND='az keyvault secret show --vault-name NAME --
 export ROTAPASS_MASTER_KEY_COMMAND='op read op://vault/rotapass/master-key'
 ```
 
+On Windows the program is resolved by bare name against `PATH` with
+`PATHEXT` honoured (so `gcloud` and `az` find their `.cmd` shims). Because
+the value is split POSIX-style on every platform, a Windows path containing
+backslashes or spaces must be double-quoted inside the variable — e.g.
+`ROTAPASS_MASTER_KEY_COMMAND='"C:\Program Files\Vault\vault.exe" kv get
+-field=key secret/rotapass'`. Unquoted, `C:\tools\vault.exe` becomes
+`C:toolsvault.exe` and is not found.
+
+One Windows-only restriction: batch files (`.bat`/`.cmd`) are launched
+through `cmd.exe` even though no shell is requested, so `cmd.exe` would
+interpret metacharacters in their arguments. An argument containing any
+of `& | < > ^ % " !` or a newline is therefore **refused** for `.bat`/`.cmd`
+programs (use the `.exe` when one is available; `.exe` programs and POSIX
+programs are unaffected).
+
 The command runs at start-up only (and once per offline command), so a
 running server keeps the key it loaded in memory: putting a new value in
 the secret manager does not affect a running server — restart it to pick

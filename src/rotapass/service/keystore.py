@@ -28,6 +28,7 @@ import binascii
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -60,6 +61,10 @@ _NONCE_LEN = 12
 _MASTER_KEY_LEN = 32
 _FORMAT = 1
 _MASTER_KEY_COMMAND_TIMEOUT = 30.0
+# cmd.exe metacharacters: batch files (.bat/.cmd) are launched through
+# cmd.exe even with shell=False on Windows, so these in an argument would
+# be interpreted instead of passed literally.
+_BATCH_METACHARS = '&|<>^%"!'
 
 
 class KeystoreError(Exception):
@@ -188,10 +193,12 @@ def decode_master_key(text: str) -> bytes:
 def _run_master_key_command(command: str, var_name: str, *, timeout: float) -> bytes:
     """Run a master-key command (no shell) and decode its stdout as the key.
 
-    The command is split with POSIX ``shlex`` on every platform, run with
-    stdin closed and stderr inherited (passed through), and its stdout --
-    stripped of surrounding whitespace -- must be the base64 master key.
-    Error messages name the variable but never the command's output.
+    The command is split with POSIX ``shlex`` on every platform, argv[0] is
+    resolved with :func:`shutil.which` (PATHEXT-aware on Windows, so bare
+    names of ``.exe``/``.cmd`` shims resolve), run with stdin closed and
+    stderr inherited (passed through), and its stdout -- stripped of
+    surrounding whitespace -- must be the base64 master key.  Error
+    messages name the variable but never the command's output.
     """
     try:
         argv = shlex.split(command, posix=True)
@@ -199,6 +206,15 @@ def _run_master_key_command(command: str, var_name: str, *, timeout: float) -> b
         raise KeystoreError(f"{var_name} is not a valid command") from exc
     if not argv:
         raise KeystoreError(f"{var_name} is empty")
+    resolved = shutil.which(argv[0])
+    if resolved is None:
+        raise KeystoreError(f"master key command {var_name}: program not found: {argv[0]}")
+    argv = [resolved, *argv[1:]]
+    if sys.platform == "win32" and resolved.lower().endswith((".bat", ".cmd")):
+        if any(c in _BATCH_METACHARS or c in "\r\n" for arg in argv[1:] for c in arg):
+            raise KeystoreError(
+                f"master key command {var_name}: batch-file arguments may not contain cmd metacharacters"
+            )
     try:
         result = subprocess.run(
             argv,
@@ -209,8 +225,9 @@ def _run_master_key_command(command: str, var_name: str, *, timeout: float) -> b
             timeout=timeout,
             check=False,
         )
-    except subprocess.TimeoutExpired as exc:
-        raise KeystoreError(f"master key command {var_name} timed out after {timeout:g} seconds") from exc
+    except subprocess.TimeoutExpired:
+        # `from None`: TimeoutExpired.output can hold the key.
+        raise KeystoreError(f"master key command {var_name} timed out after {timeout:g} seconds") from None
     except OSError as exc:
         raise KeystoreError(
             f"cannot run master key command {var_name}: {exc.strerror or 'cannot execute'}"
@@ -219,8 +236,9 @@ def _run_master_key_command(command: str, var_name: str, *, timeout: float) -> b
         raise KeystoreError(f"master key command {var_name} failed with exit code {result.returncode}")
     try:
         text = result.stdout.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise KeystoreError(f"master key command {var_name} did not produce UTF-8 output") from exc
+    except UnicodeDecodeError:
+        # `from None`: UnicodeDecodeError.object can hold the key.
+        raise KeystoreError(f"master key command {var_name} did not produce UTF-8 output") from None
     stripped = text.strip()
     if not stripped:
         raise KeystoreError(f"master key command {var_name} produced empty output")
@@ -238,13 +256,14 @@ def _load_master_key_from_prefixed_env(
     """Load a master key from ``<prefix>_MASTER_KEY[_FILE|_COMMAND]``.
 
     Exactly one source may be set; more than one is refused (ambiguity in
-    secrets configuration is a foot-gun).  Empty values count as unset.
+    secrets configuration is a foot-gun).  Empty and whitespace-only
+    values count as unset.
     """
     file_name = f"{prefix}_MASTER_KEY_FILE"
     command_name = f"{prefix}_MASTER_KEY_COMMAND"
     plain_name = f"{prefix}_MASTER_KEY"
     names = (file_name, command_name, plain_name)
-    set_sources = [(name, value) for name in names if (value := env.get(name))]
+    set_sources = [(name, value) for name in names if (value := env.get(name)) and value.strip()]
     if len(set_sources) > 1:
         set_names = ", ".join(name for name, _ in set_sources)
         raise KeystoreError(
@@ -576,9 +595,14 @@ def change_master_key(path: Path, old_master_key: bytes, new_master_key: bytes) 
     Before the file is replaced, a copy of the old file (still encrypted
     under the old key) is written atomically next to it as
     ``<state>.bak-<UTC timestamp>``; that backup path is returned.  The
-    replaced file is verified to load with the new key (and to hold the
-    same snapshot) before returning; on a verification failure the old
-    bytes are restored from the backup copy in memory.
+    persist and the verifying load (which must hold the same snapshot)
+    run in one protected block: any exception after the backup triggers
+    a restore of the old bytes, after which KeystoreError/OSError are
+    re-raised wrapped with the backup path, a KeyboardInterrupt is
+    re-raised with a ``backup_path`` attribute for the CLI, and any other
+    exception is re-raised unchanged.  If the restore itself fails, the
+    KeystoreError says plainly that the state file is now encrypted with
+    the NEW key and names the backup under the OLD key.
     """
     path = Path(path)
     if len(new_master_key) != _MASTER_KEY_LEN:
@@ -598,32 +622,40 @@ def change_master_key(path: Path, old_master_key: bytes, new_master_key: bytes) 
         backup = Path(f"{path}.bak-{timestamp}-{suffix}")
         suffix += 1
     atomic_write(backup, old_bytes)
-    new_ks = Keystore(
-        path,
-        bytes(new_master_key),
-        snap.key.epoch,
-        snap.key.s,
-        tuple(snap.key.issued_tokens),
-        snap.min_creation_epoch,
-    )
-    new_ks._persist(
-        snap.key.epoch,
-        snap.key.s,
-        tuple(snap.key.issued_tokens),
-        snap.min_creation_epoch,
-    )
     try:
+        new_ks = Keystore(
+            path,
+            bytes(new_master_key),
+            snap.key.epoch,
+            snap.key.s,
+            tuple(snap.key.issued_tokens),
+            snap.min_creation_epoch,
+        )
+        new_ks._persist(
+            snap.key.epoch,
+            snap.key.s,
+            tuple(snap.key.issued_tokens),
+            snap.min_creation_epoch,
+        )
         verified = Keystore.load(path, new_master_key)
         if verified.snapshot() != snap:
             raise KeystoreError("state file changed unexpectedly while changing the master key")
-    except (KeystoreError, OSError) as exc:
-        # Best-effort restore; the backup on disk remains either way.
+    except BaseException as exc:
         try:
             atomic_write(path, old_bytes)
-        except OSError:
-            pass
-        raise KeystoreError(
-            f"cannot verify state file after changing the master key: {exc}; "
-            f"previous state backed up to {backup}"
-        ) from exc
+        except OSError as restore_exc:
+            raise KeystoreError(
+                f"cannot change master key: {exc}; "
+                "state file is now encrypted with the NEW key; "
+                f"backup under the OLD key at {backup}"
+            ) from restore_exc
+        if isinstance(exc, KeyboardInterrupt):
+            exc.backup_path = backup  # type: ignore[attr-defined]
+            raise
+        if isinstance(exc, (KeystoreError, OSError)):
+            raise KeystoreError(
+                f"cannot change master key: {exc}; previous state restored; "
+                f"backup under the OLD key at {backup}"
+            ) from exc
+        raise
     return backup

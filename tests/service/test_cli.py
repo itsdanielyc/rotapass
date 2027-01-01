@@ -239,3 +239,37 @@ def test_cli_change_master_key_from_new_file(tmp_path, monkeypatch):
     monkeypatch.setenv("ROTAPASS_NEW_MASTER_KEY_FILE", str(new_file))
     assert cli_main(["change-master-key", "--state", str(state)]) == 0
     assert Keystore.load(state, new).epoch == 0
+
+
+def test_cli_change_master_key_keyboard_interrupt_exits_nonzero_and_names_backup(
+    tmp_path, monkeypatch, capsys
+):
+    old = generate_master_key()
+    new = generate_master_key()
+    state = tmp_path / "s.bin"
+    ks = Keystore.create(state, old)
+    original = ks.snapshot()
+
+    orig_load = Keystore.load
+    calls = {"n": 0}
+
+    def flaky(cls, path, master_key):
+        calls["n"] += 1
+        if calls["n"] == 2:  # verification load inside change_master_key
+            raise KeyboardInterrupt
+        return orig_load(path, master_key)
+
+    monkeypatch.setattr(Keystore, "load", classmethod(flaky))
+    _clear_master_env(monkeypatch)
+    monkeypatch.setenv("ROTAPASS_MASTER_KEY", base64.b64encode(old).decode())
+    monkeypatch.setenv("ROTAPASS_NEW_MASTER_KEY", base64.b64encode(new).decode())
+    assert cli_main(["change-master-key", "--state", str(state)]) == 2
+    err = capsys.readouterr().err
+    backups = list(tmp_path.glob("s.bin.bak-*"))
+    assert len(backups) == 1
+    assert str(backups[0]) in err
+    assert len(err.strip().splitlines()) == 1
+    # The interrupted swap was rolled back to the old key.
+    assert orig_load(state, old).snapshot() == original
+    with pytest.raises(KeystoreError):
+        orig_load(state, new)

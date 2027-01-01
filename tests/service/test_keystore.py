@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import inspect
 import json
 import os
 import shlex
@@ -12,12 +13,14 @@ from pathlib import Path
 import pytest
 
 from rotapass.crypto.mrcv import ModuleRCV
+from rotapass.service import keystore as keystore_module
 from rotapass.service.cli import main as cli_main
 from rotapass.service.keystore import (
     Keystore,
     KeystoreError,
     acquire_state_lock,
     atomic_write,
+    change_master_key,
     decode_master_key,
     generate_master_key,
     load_master_key_from_env,
@@ -301,6 +304,7 @@ def test_master_key_command_missing_program():
     with pytest.raises(KeystoreError) as excinfo:
         load_master_key_from_env(env)
     assert "ROTAPASS_MASTER_KEY_COMMAND" in str(excinfo.value)
+    assert "program not found: rotapass-no-such-program-xyzzy" in str(excinfo.value)
 
 
 @pytest.mark.parametrize(
@@ -351,3 +355,221 @@ def test_new_master_key_from_env_command_file_and_plain(tmp_path):
     assert text not in str(excinfo.value)
     with pytest.raises(KeystoreError):
         load_new_master_key_from_env({})
+
+
+def test_master_key_command_timeout_cause_is_none_and_no_stdout_leak():
+    master = generate_master_key()
+    text = base64.b64encode(master).decode()
+    code = f"import sys, time; print({text!r}, flush=True); time.sleep(10)"
+    env = {"ROTAPASS_MASTER_KEY_COMMAND": _python_command(code)}
+    with pytest.raises(KeystoreError) as excinfo:
+        load_master_key_from_env(env, command_timeout=0.5)
+    assert excinfo.value.__cause__ is None
+    assert text not in str(excinfo.value)
+
+
+def test_master_key_command_invalid_utf8_cause_is_none_and_no_leak():
+    master = generate_master_key()
+    text = base64.b64encode(master).decode()
+    code = f"import sys; sys.stdout.buffer.write(b'\\xff\\xfe' + {text.encode()!r})"
+    env = {"ROTAPASS_MASTER_KEY_COMMAND": _python_command(code)}
+    with pytest.raises(KeystoreError) as excinfo:
+        load_master_key_from_env(env)
+    assert excinfo.value.__cause__ is None
+    assert text not in str(excinfo.value)
+
+
+def test_master_key_command_stdin_is_closed():
+    master = generate_master_key()
+    text = base64.b64encode(master).decode()
+    code = f"import sys; data = sys.stdin.read(); print({text!r} if data == '' else 'not-empty')"
+    env = {"ROTAPASS_MASTER_KEY_COMMAND": _python_command(code)}
+    assert load_master_key_from_env(env) == master
+
+
+def test_master_key_command_metacharacters_passed_literally(tmp_path):
+    master = generate_master_key()
+    text = base64.b64encode(master).decode()
+    marker = tmp_path / "marker.txt"
+    arg = f"a&b|c & echo hacked > {marker}"
+    code = f"import sys; print({text!r} if sys.argv[1] == {arg!r} else 'wrong')"
+    command = f"{_python_command(code)} {shlex.quote(arg)}"
+    assert load_master_key_from_env({"ROTAPASS_MASTER_KEY_COMMAND": command}) == master
+    assert not marker.exists()
+
+
+def test_master_key_default_command_timeout_is_30_seconds():
+    for loader in (load_master_key_from_env, load_new_master_key_from_env):
+        default = inspect.signature(loader).parameters["command_timeout"].default
+        assert default == 30
+
+
+def test_master_key_whitespace_only_values_are_unset():
+    master = generate_master_key()
+    text = base64.b64encode(master).decode()
+    env = {
+        "ROTAPASS_MASTER_KEY_FILE": "   ",
+        "ROTAPASS_MASTER_KEY_COMMAND": " \t\n",
+        "ROTAPASS_MASTER_KEY": text,
+    }
+    assert load_master_key_from_env(env) == master
+    with pytest.raises(KeystoreError, match="no master key"):
+        load_master_key_from_env({"ROTAPASS_MASTER_KEY": "   "})
+    new_env = {
+        "ROTAPASS_NEW_MASTER_KEY_FILE": "  ",
+        "ROTAPASS_NEW_MASTER_KEY_COMMAND": " ",
+        "ROTAPASS_NEW_MASTER_KEY": text,
+    }
+    assert load_new_master_key_from_env(new_env) == master
+
+
+def _write_cmd_shim(tmp_path, text):
+    shim_dir = tmp_path / "bin"
+    shim_dir.mkdir(exist_ok=True)
+    shim = shim_dir / "rpkeyfetch.cmd"
+    shim.write_bytes(b"@echo off\r\n@echo " + text.encode() + b"\r\n")
+    return shim_dir
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows .cmd shim resolution")
+def test_master_key_command_windows_cmd_shim_resolves_by_bare_name(tmp_path, monkeypatch):
+    master = generate_master_key()
+    text = base64.b64encode(master).decode()
+    shim_dir = _write_cmd_shim(tmp_path, text)
+    monkeypatch.setenv("PATH", str(shim_dir) + os.pathsep + os.environ.get("PATH", ""))
+    assert load_master_key_from_env({"ROTAPASS_MASTER_KEY_COMMAND": "rpkeyfetch"}) == master
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows .cmd shim resolution")
+@pytest.mark.parametrize("arg", ["a&b", "a|b", "a<b", "a>b", "a^b", "a%b", "a!b", 'a"b', "a\nb"])
+def test_master_key_command_windows_batch_metacharacters_refused(tmp_path, monkeypatch, arg):
+    master = generate_master_key()
+    text = base64.b64encode(master).decode()
+    shim_dir = _write_cmd_shim(tmp_path, text)
+    monkeypatch.setenv("PATH", str(shim_dir) + os.pathsep + os.environ.get("PATH", ""))
+    command = f"rpkeyfetch {shlex.quote(arg)}"
+    with pytest.raises(KeystoreError, match="batch-file arguments may not contain cmd metacharacters"):
+        load_master_key_from_env({"ROTAPASS_MASTER_KEY_COMMAND": command})
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows .cmd shim resolution")
+def test_master_key_command_windows_batch_injection_refused_and_not_executed(tmp_path, monkeypatch):
+    master = generate_master_key()
+    text = base64.b64encode(master).decode()
+    shim_dir = _write_cmd_shim(tmp_path, text)
+    monkeypatch.setenv("PATH", str(shim_dir) + os.pathsep + os.environ.get("PATH", ""))
+    marker = tmp_path / "marker.txt"
+    arg = f"a & echo pwned > {marker}"
+    command = f"rpkeyfetch {shlex.quote(arg)}"
+    with pytest.raises(KeystoreError, match="cmd metacharacters"):
+        load_master_key_from_env({"ROTAPASS_MASTER_KEY_COMMAND": command})
+    assert not marker.exists()
+
+
+def _patch_second_load(monkeypatch, behaviour):
+    """Make Keystore.load raise/return `behaviour` on its 2nd call (verification)."""
+    orig_load = Keystore.load
+    calls = {"n": 0}
+
+    def flaky(cls, path, master_key):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            return behaviour()
+        return orig_load(path, master_key)
+
+    monkeypatch.setattr(Keystore, "load", classmethod(flaky))
+    return orig_load
+
+
+def test_change_master_key_verification_exception_restores_old_state(tmp_path, monkeypatch):
+    old, new = generate_master_key(), generate_master_key()
+    state = tmp_path / "state.bin"
+    ks = Keystore.create(state, old)
+    ks.rotate()
+    original = ks.snapshot()
+
+    def boom():
+        raise RuntimeError("injected verification failure")
+
+    orig_load = _patch_second_load(monkeypatch, boom)
+    with pytest.raises(RuntimeError, match="injected verification failure"):
+        change_master_key(state, old, new)
+    assert orig_load(state, old).snapshot() == original
+    with pytest.raises(KeystoreError):
+        orig_load(state, new)
+    backups = list(tmp_path.glob("state.bin.bak-*"))
+    assert len(backups) == 1
+    assert orig_load(backups[0], old).snapshot() == original
+
+
+def test_change_master_key_verification_snapshot_mismatch_is_caught(tmp_path, monkeypatch):
+    old, new = generate_master_key(), generate_master_key()
+    state = tmp_path / "state.bin"
+    ks = Keystore.create(state, old)
+    original = ks.snapshot()
+    other_state = tmp_path / "other.bin"
+    other_master = generate_master_key()
+    Keystore.create(other_state, other_master)
+
+    pre_patch_load = Keystore.load
+
+    def wrong_snapshot():
+        return pre_patch_load(other_state, other_master)
+
+    orig_load = _patch_second_load(monkeypatch, wrong_snapshot)
+    with pytest.raises(KeystoreError, match="restored"):
+        change_master_key(state, old, new)
+    assert orig_load(state, old).snapshot() == original
+    with pytest.raises(KeystoreError):
+        orig_load(state, new)
+
+
+def test_change_master_key_restore_failure_is_reported(tmp_path, monkeypatch):
+    old, new = generate_master_key(), generate_master_key()
+    state = tmp_path / "state.bin"
+    ks = Keystore.create(state, old)
+    original = ks.snapshot()
+
+    def boom():
+        raise KeystoreError("injected verification failure")
+
+    orig_load = _patch_second_load(monkeypatch, boom)
+    orig_atomic_write = keystore_module.atomic_write
+    calls = {"n": 0}
+
+    def flaky_atomic_write(path, data):
+        calls["n"] += 1
+        if calls["n"] == 3:  # backup, persist, then the failing restore
+            raise OSError("injected restore failure")
+        return orig_atomic_write(path, data)
+
+    monkeypatch.setattr(keystore_module, "atomic_write", flaky_atomic_write)
+    with pytest.raises(KeystoreError) as excinfo:
+        change_master_key(state, old, new)
+    msg = str(excinfo.value)
+    backups = list(tmp_path.glob("state.bin.bak-*"))
+    assert len(backups) == 1
+    assert "state file is now encrypted with the NEW key; backup under the OLD key at " in msg
+    assert str(backups[0]) in msg
+    # Persist succeeded and the restore failed: the file is under the NEW key.
+    assert orig_load(state, new).snapshot() == original
+    with pytest.raises(KeystoreError):
+        orig_load(state, old)
+
+
+def test_change_master_key_keyboard_interrupt_restores_and_names_backup(tmp_path, monkeypatch):
+    old, new = generate_master_key(), generate_master_key()
+    state = tmp_path / "state.bin"
+    ks = Keystore.create(state, old)
+    original = ks.snapshot()
+
+    def interrupt():
+        raise KeyboardInterrupt
+
+    orig_load = _patch_second_load(monkeypatch, interrupt)
+    with pytest.raises(KeyboardInterrupt) as excinfo:
+        change_master_key(state, old, new)
+    assert orig_load(state, old).snapshot() == original
+    backups = list(tmp_path.glob("state.bin.bak-*"))
+    assert len(backups) == 1
+    assert getattr(excinfo.value, "backup_path", None) == backups[0]
