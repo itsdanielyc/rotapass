@@ -202,19 +202,19 @@ def test_verify_malformed_inputs_never_raise():
 
 
 def test_shake_uniform_sampling_range_and_determinism():
-    vals = _uniform_mod_q(b"rpv-test-uniform", 20000)
+    vals = _uniform_mod_q(b"rotapass-test-uniform", 20000)
     assert int(vals.min()) >= 0
     assert int(vals.max()) < _Q  # fails if rejection sampling is dropped
-    assert np.array_equal(vals, _uniform_mod_q(b"rpv-test-uniform", 20000))
-    assert not np.array_equal(vals[:100], _uniform_mod_q(b"rpv-test-other", 20000)[:100])
+    assert np.array_equal(vals, _uniform_mod_q(b"rotapass-test-uniform", 20000))
+    assert not np.array_equal(vals[:100], _uniform_mod_q(b"rotapass-test-other", 20000)[:100])
     assert len(set(vals.tolist())) >= 19500  # genuinely spread over [0, q)
 
 
 def test_shake_cbd_sampling_range_and_distribution():
-    vals = _cbd_from_seed(b"rpv-test-cbd", 20000)
+    vals = _cbd_from_seed(b"rotapass-test-cbd", 20000)
     assert set(vals.tolist()) <= {-2, -1, 0, 1, 2}
     assert int(vals.max()) <= 2 and int(vals.min()) >= -2
-    assert np.array_equal(vals, _cbd_from_seed(b"rpv-test-cbd", 20000))
+    assert np.array_equal(vals, _cbd_from_seed(b"rotapass-test-cbd", 20000))
     # CBD(2) shape: P(0) = 6/16, P(+/-2) = 1/16 each. A flat draw on
     # [-2, 2] (20% zeros) or a wider error would fail these bounds.
     zeros = int((vals == 0).sum())
@@ -230,7 +230,7 @@ def test_uniform_sampler_is_rejection_not_modulo_biased():
     # values map there): expected fraction 2*8191/2^23, about twice the
     # honest 8191/q.  With 200k samples the honest count is about 195
     # (sd about 14); the bounds below are decisive either way.
-    vals = _uniform_mod_q(b"rpv-test-uniform-bias", 200_000)
+    vals = _uniform_mod_q(b"rotapass-test-uniform-bias", 200_000)
     below = int((vals < 8191).sum())
     assert 140 <= below <= 270, below
 
