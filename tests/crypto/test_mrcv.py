@@ -8,6 +8,7 @@ import os
 import numpy as np
 import pytest
 
+import rotapass.crypto.mrcv as mrcv
 from rotapass.crypto.mrcv import (
     _BASE,
     _K,
@@ -507,3 +508,33 @@ def test_mrcv_resume_continues_chain():
         ModuleRCV.resume(0, b"short", ())
     with pytest.raises(ValueError):
         ModuleRCV.resume(-1, k1.s, ())
+
+
+def test_record_format_v2_sizes_and_compression_pinned():
+    # The shipped parameters were chosen by scripts/noise_budget.py; a
+    # change must be deliberate and re-measured, so pin them here.
+    assert (mrcv._T_A, mrcv._T_B) == (11, 7)
+    assert mrcv._RECORD_SIZE == 1993
+    # Decompress has exactly one tie per width (q/2 = 4190208.5); it
+    # rounds half up, and that value compresses back to the same code.
+    for t, tie in ((11, 1024), (7, 64)):
+        y = np.array([tie], dtype=np.int64)
+        assert int(mrcv._decompress(y, t)[0]) == 4190209
+        assert int(mrcv._compress(mrcv._decompress(y, t), t)[0]) == tie
+
+
+def test_noise_budget_failure_estimate_is_two_sided():
+    import importlib.util
+    import math
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[2] / "scripts" / "noise_budget.py"
+    spec = importlib.util.spec_from_file_location("noise_budget", path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    sigma = 191_856.0
+    z = (mrcv._Q / 4) / sigma
+    expected = math.log2(512 * 0.5 * math.erfc(z / math.sqrt(2)))
+    assert math.isclose(mod._log2_failure(sigma), expected, rel_tol=1e-12)
+    assert mod._log2_failure(sigma) < -64

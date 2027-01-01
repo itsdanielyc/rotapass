@@ -13,7 +13,8 @@ record), and measures the centred decryption noise
 records (default 2,000; the same secrets and fresh records for every
 candidate, tokens rebuilt per L).  It fits the noise variance
 linearly in age, estimates the per-record decryption failure
-probability at age 16 as ``256 * Q((q/4) / sigma_16)``, cross-checks
+probability at age 16 as ``512 * Q((q/4) / sigma_16)`` (256
+coefficients, two-sided tail), cross-checks
 the measured sigmas against the analytic variance budget, verifies
 backward secret derivation for each token choice, and prints the
 candidate table from which the shipped parameters were chosen:
@@ -173,10 +174,12 @@ def _analytic_sigma(age: int, t_a: int, t_b: int, ks_var: float) -> float:
 
 def _log2_failure(sigma: float) -> float:
     z = (_Q / 4) / sigma
-    tail = 0.5 * math.erfc(z / math.sqrt(2))
+    tail = 0.5 * math.erfc(z / math.sqrt(2))  # one side of the Gaussian
     if tail <= 0.0:
         return -1000.0
-    return math.log2(256.0 * tail)
+    # Decryption fails if any of the 256 coefficients strays past q/4 on
+    # either side: 256 coefficients x 2 sides.
+    return math.log2(512.0 * tail)
 
 
 def main() -> int:
