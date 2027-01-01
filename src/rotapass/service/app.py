@@ -45,8 +45,8 @@ from .envelope import (
     apply_tokens_to_envelopes,
     decode_envelope,
     encode_envelope,
+    live_creation_epoch,
     params_acceptable,
-    record_creation_epoch,
 )
 from .keystore import Keystore, KeystoreError, KeystoreSnapshot
 from .limits import LoginLimiter
@@ -126,14 +126,7 @@ def _rekey_one(text: str, snap: KeystoreSnapshot) -> str | None:
         env = decode_envelope(text)
     except ValueError:
         return None
-    creation = record_creation_epoch(env.record)
-    if (
-        creation is None
-        or env.epoch > snap.epoch
-        or creation > env.epoch
-        or creation > snap.epoch
-        or creation < snap.min_creation_epoch
-    ):
+    if live_creation_epoch(env, snap.epoch, snap.min_creation_epoch) is None:
         return None
     record = env.record
     if env.epoch < snap.epoch:
@@ -197,14 +190,8 @@ def _apply_envelopes(records: list[str], snap: KeystoreSnapshot) -> tuple[list[s
             out.append(text)
             failed.append(idx)
             continue
-        creation = record_creation_epoch(env.record)
-        if (
-            creation is None
-            or env.epoch > snap.epoch
-            or creation > env.epoch
-            or creation > snap.epoch
-            or creation < snap.min_creation_epoch
-            or not isinstance(moved_text, str)
+        if live_creation_epoch(env, snap.epoch, snap.min_creation_epoch) is None or not isinstance(
+            moved_text, str
         ):
             out.append(text)
             failed.append(idx)
@@ -547,15 +534,10 @@ def create_app(
             # timing does not reveal which case happened (envelope params
             # and chain length of accepted records remain visible by
             # construction; Argon2 dominates the rest).
-            creation = record_creation_epoch(env.record) if env is not None else None
-            if (
-                env is None
-                or creation is None
-                or env.epoch > snap.epoch
-                or creation > env.epoch
-                or creation > snap.epoch
-                or creation < snap.min_creation_epoch
-            ):
+            creation = (
+                live_creation_epoch(env, snap.epoch, snap.min_creation_epoch) if env is not None else None
+            )
+            if env is None or creation is None:
                 await _argon(password, _DUMMY_SALT, argon_params, limiter)
                 return fail()
             x = await _argon(password, env.salt, env.params, limiter)
