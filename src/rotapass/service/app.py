@@ -31,8 +31,8 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from ..hashing import OWASP_MIN, Argon2Params, argon2id_hash
-from ..mrcv import ModuleRCV, MRCVKey
+from ..crypto.hashing import OWASP_MIN, Argon2Params, argon2id_hash
+from ..crypto.mrcv import ModuleRCV, MRCVKey
 from .envelope import (
     SALT_LEN,
     apply_tokens_to_envelopes,
@@ -144,9 +144,7 @@ def _rekey_one(text: str, snap: KeystoreSnapshot) -> str | None:
         return None
 
 
-def _rekey_envelopes(
-    records: list[str], snap: KeystoreSnapshot
-) -> tuple[list[str], list[int]]:
+def _rekey_envelopes(records: list[str], snap: KeystoreSnapshot) -> tuple[list[str], list[int]]:
     out: list[str] = []
     failed: list[int] = []
     for idx, text in enumerate(records):
@@ -206,21 +204,18 @@ async def _read_body_limited(request: Request, limit: int) -> bytes:
     return b"".join(chunks)
 
 
-async def _read_json_object(
-    request: Request, limit: int, *, allow_empty: bool = False
-) -> dict[str, Any]:
+async def _read_json_object(request: Request, limit: int, *, allow_empty: bool = False) -> dict[str, Any]:
     body = await _read_body_limited(request, limit)
     if not body.strip():
         if allow_empty:
             return {}
         raise ApiError(400, "request body must be a JSON object")
+
     def _reject_constant(value: str) -> Any:
         raise ValueError(f"invalid JSON constant {value!r}")
 
     try:
-        data = json.loads(
-            body.decode("utf-8"), parse_constant=_reject_constant
-        )
+        data = json.loads(body.decode("utf-8"), parse_constant=_reject_constant)
     except (UnicodeDecodeError, ValueError, RecursionError):
         # ValueError covers JSONDecodeError and oversized integers
         # (Python's int-digit limit); RecursionError covers deeply
@@ -269,9 +264,7 @@ def _endpoint(fn: _Handler) -> _Handler:
         try:
             return await fn(request)
         except ApiError as exc:
-            return JSONResponse(
-                {"error": exc.message}, status_code=exc.status, headers=exc.headers
-            )
+            return JSONResponse({"error": exc.message}, status_code=exc.status, headers=exc.headers)
         except Exception:
             logger.exception("unhandled error in %s", getattr(fn, "__name__", "endpoint"))
             return JSONResponse({"error": "internal error"}, status_code=500)
@@ -291,9 +284,7 @@ def create_app(
         if not isinstance(token, str) or len(token) < _MIN_TOKEN_CHARS:
             raise ValueError(f"{name} must be at least {_MIN_TOKEN_CHARS} characters")
         if any(not 33 <= ord(ch) <= 126 for ch in token):
-            raise ValueError(
-                f"{name} must contain only printable non-space ASCII characters"
-            )
+            raise ValueError(f"{name} must contain only printable non-space ASCII characters")
     if hmac.compare_digest(api_token, admin_token):
         raise ValueError("api token and admin token must be different")
     if not params_acceptable(argon_params):
@@ -453,9 +444,7 @@ def create_app(
         data = await _read_json_object(request, _APPLY_BODY_LIMIT)
         records = _validate_envelope_entries(data.get("records"))
         snap = keystore.snapshot()
-        updated = await asyncio.to_thread(
-            apply_tokens_to_envelopes, records, snap.tokens, snap.epoch
-        )
+        updated = await asyncio.to_thread(apply_tokens_to_envelopes, records, snap.tokens, snap.epoch)
         return JSONResponse({"records": updated})
 
     @_endpoint

@@ -9,7 +9,7 @@ import os
 import sys
 from pathlib import Path
 
-from ..hashing import OWASP_MIN, TEST_ONLY
+from ..crypto.hashing import OWASP_MIN, TEST_ONLY
 from .app import create_app
 from .keystore import (
     Keystore,
@@ -33,13 +33,9 @@ def _check_tokens() -> tuple[str, str]:
     admin = os.environ.get("ROTAPASS_ADMIN_TOKEN", "")
     for name, value in (("ROTAPASS_API_TOKEN", api), ("ROTAPASS_ADMIN_TOKEN", admin)):
         if len(value) < _MIN_TOKEN_CHARS:
-            raise KeystoreError(
-                f"{name} must be set and at least {_MIN_TOKEN_CHARS} characters"
-            )
+            raise KeystoreError(f"{name} must be set and at least {_MIN_TOKEN_CHARS} characters")
         if any(not 33 <= ord(ch) <= 126 for ch in value):
-            raise KeystoreError(
-                f"{name} must contain only printable non-space ASCII characters"
-            )
+            raise KeystoreError(f"{name} must contain only printable non-space ASCII characters")
     if api == admin:
         raise KeystoreError("ROTAPASS_API_TOKEN and ROTAPASS_ADMIN_TOKEN must be different")
     return api, admin
@@ -52,9 +48,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    sub.add_parser(
-        "gen-master-key", help="print a new random master key (base64, 32 bytes)"
-    )
+    sub.add_parser("gen-master-key", help="print a new random master key (base64, 32 bytes)")
 
     p_init = sub.add_parser("init", help="create a fresh epoch-0 state file")
     p_init.add_argument("--state", required=True, type=Path, help="state file path")
@@ -70,9 +64,7 @@ def main(argv: list[str] | None = None) -> int:
         help="Argon2id parameter set for new/refreshed records (default: owasp)",
     )
 
-    p_rotate = sub.add_parser(
-        "rotate", help="rotate to the next epoch offline (service stopped)"
-    )
+    p_rotate = sub.add_parser("rotate", help="rotate to the next epoch offline (service stopped)")
     p_rotate.add_argument("--state", required=True, type=Path, help="state file path")
 
     p_retire = sub.add_parser(
@@ -80,9 +72,7 @@ def main(argv: list[str] | None = None) -> int:
         help="retire records created before an epoch (offline; service stopped)",
     )
     p_retire.add_argument("--state", required=True, type=Path, help="state file path")
-    p_retire.add_argument(
-        "--before-epoch", required=True, type=int, help="reject creation epochs below this"
-    )
+    p_retire.add_argument("--before-epoch", required=True, type=int, help="reject creation epochs below this")
 
     p_status = sub.add_parser("status", help="show epoch and token count")
     p_status.add_argument("--state", required=True, type=Path, help="state file path")
@@ -140,8 +130,7 @@ def main(argv: list[str] | None = None) -> int:
                 import uvicorn
 
                 print(
-                    f"rotapass serving on {args.host}:{args.port} "
-                    f"(epoch {ks.epoch}, argon2={args.argon2})",
+                    f"rotapass serving on {args.host}:{args.port} (epoch {ks.epoch}, argon2={args.argon2})",
                     flush=True,
                 )
                 uvicorn.run(app, host=args.host, port=args.port, log_level="info")

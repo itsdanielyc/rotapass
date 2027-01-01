@@ -1,4 +1,4 @@
-"""Tests for rotapass.mrcv.ModuleRCV (Module-LWE RCV)."""
+"""Tests for rotapass.crypto.mrcv.ModuleRCV (Module-LWE RCV)."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import os
 import numpy as np
 import pytest
 
-from rotapass.mrcv import (
+from rotapass.crypto.mrcv import (
     _BASE,
     _K,
     _L,
@@ -249,9 +249,7 @@ def test_token_errors_are_secret_cbd_and_not_derivable_from_sigma():
     for i in range(_K):
         for j in range(_L):
             alpha = _alpha_array(sigma, i, j)
-            residual = _centred(
-                (betas[i, j] - _inner(alpha, k1.secret) - ((_BASE**j) * k0.secret[i])) % _Q
-            )
+            residual = _centred((betas[i, j] - _inner(alpha, k1.secret) - ((_BASE**j) * k0.secret[i])) % _Q)
             residuals.append(residual)
             sigma_derived.append(_error_poly(sigma, i, j))
     residuals_arr = np.stack(residuals)
@@ -367,3 +365,25 @@ def test_old_key_forgery_documented_limit_and_rekeyed_record_creation_epoch():
     assert _creation_epoch(rekeyed) == 2
     assert scheme.verify(keys[2], b"alice", x_honest, rekeyed)
     assert not scheme.verify(keys[2], b"alice", x_attacker, rekeyed)
+
+
+def test_mrcv_resume_continues_chain():
+    scheme = ModuleRCV()
+    scheme.keygen()  # epoch 0
+    k1 = scheme.keygen()
+    resumed = ModuleRCV.resume(k1.epoch, k1.s, k1.issued_tokens)
+    k2 = resumed.keygen()
+    assert k2.epoch == 2
+    assert len(k2.issued_tokens) == 2
+    # The new token really links k1 -> k2.
+    assert scheme.tokens(k1, k2, [b""]) == [k2.issued_tokens[1]]
+    x = b"\x07" * 32
+    record = scheme.protect(k1, b"alice", x)
+    moved = scheme.apply(k2.issued_tokens[1], record)
+    assert scheme.verify(k2, b"alice", x, moved)
+    with pytest.raises(ValueError):
+        ModuleRCV.resume(2, k1.s, k1.issued_tokens)  # epoch/token mismatch
+    with pytest.raises(ValueError):
+        ModuleRCV.resume(0, b"short", ())
+    with pytest.raises(ValueError):
+        ModuleRCV.resume(-1, k1.s, ())

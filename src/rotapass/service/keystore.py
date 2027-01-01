@@ -37,7 +37,7 @@ from pathlib import Path
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from ..mrcv import ModuleRCV, MRCVKey
+from ..crypto.mrcv import ModuleRCV, MRCVKey
 
 __all__ = [
     "KeystoreError",
@@ -175,9 +175,7 @@ def decode_master_key(text: str) -> bytes:
     except (binascii.Error, ValueError) as exc:
         raise KeystoreError("master key is not valid base64") from exc
     if len(raw) != _MASTER_KEY_LEN:
-        raise KeystoreError(
-            f"master key must decode to {_MASTER_KEY_LEN} bytes, got {len(raw)}"
-        )
+        raise KeystoreError(f"master key must decode to {_MASTER_KEY_LEN} bytes, got {len(raw)}")
     return raw
 
 
@@ -189,9 +187,7 @@ def load_master_key_from_env(env: Mapping[str, str] | None = None) -> bytes:
         try:
             text = Path(path).read_text(encoding="utf-8")
         except OSError as exc:
-            raise KeystoreError(
-                f"cannot read master key file {path!r}: {exc.strerror or exc}"
-            ) from exc
+            raise KeystoreError(f"cannot read master key file {path!r}: {exc.strerror or exc}") from exc
         return decode_master_key(text)
     value = env.get("ROTAPASS_MASTER_KEY")
     if value:
@@ -279,9 +275,7 @@ class Keystore:
         self._path = Path(path)
         self._master = bytes(master_key)
         self._scheme = scheme
-        key = MRCVKey(
-            epoch=epoch, s=bytes(s), issued_tokens=tuple(bytes(t) for t in tokens)
-        )
+        key = MRCVKey(epoch=epoch, s=bytes(s), issued_tokens=tuple(bytes(t) for t in tokens))
         self._snapshot = KeystoreSnapshot(key=key, min_creation_epoch=min_creation_epoch)
         self._lock = threading.Lock()
 
@@ -305,16 +299,12 @@ class Keystore:
         try:
             data = path.read_bytes()
         except OSError as exc:
-            raise KeystoreError(
-                f"cannot read state file {path}: {exc.strerror or exc}"
-            ) from exc
+            raise KeystoreError(f"cannot read state file {path}: {exc.strerror or exc}") from exc
         epoch, s, tokens, min_creation_epoch = cls._decrypt(data, master_key)
         return cls(path, master_key, epoch, s, tokens, min_creation_epoch)
 
     @staticmethod
-    def _decrypt(
-        data: bytes, master_key: bytes
-    ) -> tuple[int, bytes, tuple[bytes, ...], int]:
+    def _decrypt(data: bytes, master_key: bytes) -> tuple[int, bytes, tuple[bytes, ...], int]:
         if len(master_key) != _MASTER_KEY_LEN:
             raise KeystoreError(f"master key must be {_MASTER_KEY_LEN} bytes")
         if len(data) <= _NONCE_LEN + 16:
@@ -323,9 +313,7 @@ class Keystore:
         try:
             plaintext = AESGCM(master_key).decrypt(nonce, ct, _AD)
         except InvalidTag as exc:
-            raise KeystoreError(
-                "cannot decrypt state file: wrong master key or corrupt state file"
-            ) from exc
+            raise KeystoreError("cannot decrypt state file: wrong master key or corrupt state file") from exc
         try:
             obj = json.loads(plaintext.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -416,13 +404,9 @@ class Keystore:
                 # The scheme advanced in memory but nothing was persisted;
                 # rebuild it from the persisted state so a retry rotates
                 # cleanly from the old epoch.
-                self._scheme = ModuleRCV.resume(
-                    old.key.epoch, old.key.s, old.key.issued_tokens
-                )
+                self._scheme = ModuleRCV.resume(old.key.epoch, old.key.s, old.key.issued_tokens)
                 raise
-            self._snapshot = KeystoreSnapshot(
-                key=new_key, min_creation_epoch=old.min_creation_epoch
-            )
+            self._snapshot = KeystoreSnapshot(key=new_key, min_creation_epoch=old.min_creation_epoch)
             return new_key
 
     def retire(self, before_epoch: int) -> KeystoreSnapshot:
@@ -449,7 +433,5 @@ class Keystore:
                 old.key.issued_tokens,
                 before_epoch,
             )
-            self._snapshot = KeystoreSnapshot(
-                key=old.key, min_creation_epoch=before_epoch
-            )
+            self._snapshot = KeystoreSnapshot(key=old.key, min_creation_epoch=before_epoch)
             return self._snapshot

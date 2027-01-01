@@ -55,17 +55,26 @@ def main() -> None:
 
     record = call(base, "/v1/register", api, {"user": "smoke-user", "password": "pw-1"})["record"]
     check(record.startswith("rpv1."), "register returns a record")
-    check(call(base, "/v1/verify", api, {"user": "smoke-user", "password": "pw-1", "record": record})
-          == {"ok": True}, "correct password accepted")
-    check(call(base, "/v1/verify", api, {"user": "smoke-user", "password": "nope", "record": record})
-          == {"ok": False}, "wrong password refused")
+    check(
+        call(base, "/v1/verify", api, {"user": "smoke-user", "password": "pw-1", "record": record})
+        == {"ok": True},
+        "correct password accepted",
+    )
+    check(
+        call(base, "/v1/verify", api, {"user": "smoke-user", "password": "nope", "record": record})
+        == {"ok": False},
+        "wrong password refused",
+    )
 
     call(base, "/v1/rotate", admin, {})
     check(call(base, "/v1/health")["epoch"] == epoch + 1, "rotate advances the epoch")
     after = call(base, "/v1/verify", api, {"user": "smoke-user", "password": "pw-1", "record": record})
     check(after.get("ok") is True and "record" in after, "old record still logs in and is refreshed")
-    check(call(base, "/v1/verify", api, {"user": "smoke-user", "password": "pw-1", "record": after["record"]})
-          == {"ok": True}, "refreshed record logs in")
+    check(
+        call(base, "/v1/verify", api, {"user": "smoke-user", "password": "pw-1", "record": after["record"]})
+        == {"ok": True},
+        "refreshed record logs in",
+    )
 
 
 if __name__ == "__main__":
