@@ -1,0 +1,78 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --locked
+      - run: uv run ruff check src tests scripts
+      - run: uv run mypy
+
+  test:
+    name: test (${{ matrix.os }}, py${{ matrix.python }}${{ matrix.resolution == 'lowest-direct' && ', oldest deps' || '' }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ["3.10", "3.14"]
+        resolution: [locked]
+        include:
+          - os: ubuntu-latest
+            python: "3.10"
+            resolution: lowest-direct
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install (locked)
+        if: matrix.resolution == 'locked'
+        run: uv sync --locked
+      - name: Install (oldest allowed versions)
+        if: matrix.resolution == 'lowest-direct'
+        run: uv sync --resolution lowest-direct
+      - run: uv run --no-sync pytest -q
+        timeout-minutes: 10
+
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t rotapass:ci .
+      - name: Start the image and run the smoke test
+        env:
+          ROTAPASS_API_TOKEN: ci-api-token-0123456789abcdef0123456789
+          ROTAPASS_ADMIN_TOKEN: ci-admin-token-0123456789abcdef012345678
+        run: |
+          set -euo pipefail
+          docker run --rm rotapass:ci rotapass gen-master-key > master_key.txt
+          chmod 644 master_key.txt
+          docker volume create rotapass-ci
+          common=(-v rotapass-ci:/data -v "$PWD/master_key.txt:/run/secrets/rotapass_master_key:ro"
+                  -e ROTAPASS_MASTER_KEY_FILE=/run/secrets/rotapass_master_key
+                  -e ROTAPASS_API_TOKEN -e ROTAPASS_ADMIN_TOKEN
+                  --cap-drop ALL --security-opt no-new-privileges:true)
+          docker run --rm "${common[@]}" rotapass:ci rotapass init --state /data/state.bin
+          docker run -d --name rotapass-ci -p 127.0.0.1:8000:8000 "${common[@]}" rotapass:ci
+          timeout 120 python3 scripts/smoke_test.py http://127.0.0.1:8000 || { docker logs rotapass-ci; exit 1; }
+      - name: Container logs
+        if: always()
+        run: docker logs rotapass-ci || true

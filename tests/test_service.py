@@ -15,8 +15,8 @@ from types import SimpleNamespace
 import pytest
 from starlette.testclient import TestClient
 
-from rotapass.mrcv import ModuleRCV
 from rotapass.hashing import TEST_ONLY, Argon2Params
+from rotapass.mrcv import ModuleRCV
 from rotapass.service import app as app_module
 from rotapass.service.app import ApiError, _ArgonLimiter, create_app
 from rotapass.service.cli import main as cli_main
@@ -193,7 +193,7 @@ def test_state_round_trip_and_encryption(tmp_path):
     ks = Keystore.create(state, master)
     key = ks.current_key
     raw = state.read_bytes()
-    with pytest.raises(Exception):
+    with pytest.raises(ValueError):
         json.loads(raw)
     assert key.s not in raw
     assert base64.b64encode(key.s) not in raw
@@ -305,7 +305,7 @@ def test_master_key_decoding_and_env(tmp_path):
 
 def test_mrcv_resume_continues_chain():
     scheme = ModuleRCV()
-    k0 = scheme.keygen()
+    scheme.keygen()  # epoch 0
     k1 = scheme.keygen()
     resumed = ModuleRCV.resume(k1.epoch, k1.s, k1.issued_tokens)
     k2 = resumed.keygen()
@@ -1329,8 +1329,8 @@ def test_verify_limiter_busy_on_params_refresh_with_dead_record(tmp_path, monkey
     # landed during the first hash: clean 503, and no ERROR log.
     import logging
 
-    from rotapass.hashing import Argon2Params
     import rotapass.service.app as app_mod
+    from rotapass.hashing import Argon2Params
 
     old = make_service(tmp_path, name="s.bin", params=Argon2Params(1, 64, 1))
     rec = register(old.client, "alice", "alice-password")  # creation 0

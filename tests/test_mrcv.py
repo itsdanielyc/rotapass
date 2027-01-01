@@ -12,8 +12,9 @@ from rotapass.mrcv import (
     _BASE,
     _K,
     _L,
-    _N,
     _Q,
+    ModuleRCV,
+    MRCVKey,
     _alpha_array,
     _cbd_from_seed,
     _centred,
@@ -24,8 +25,6 @@ from rotapass.mrcv import (
     _parse_record,
     _parse_token,
     _uniform_mod_q,
-    MRCVKey,
-    ModuleRCV,
 )
 
 _HEADER_LEN = 9  # version byte || creation epoch (8 bytes BE)

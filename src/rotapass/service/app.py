@@ -23,15 +23,16 @@ import json
 import logging
 import os
 import threading
-from typing import Any, Awaitable, Callable
+from collections.abc import Awaitable, Callable
+from typing import Any
 
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from ..mrcv import MRCVKey, ModuleRCV
 from ..hashing import OWASP_MIN, Argon2Params, argon2id_hash
+from ..mrcv import ModuleRCV, MRCVKey
 from .envelope import (
     SALT_LEN,
     apply_tokens_to_envelopes,
@@ -259,7 +260,10 @@ def _token_matches(presented: str | None, expected: str) -> bool:
     return hmac.compare_digest(presented.encode("utf-8"), expected.encode("utf-8"))
 
 
-def _endpoint(fn: Callable[[Request], Awaitable[JSONResponse]]) -> Callable[[Request], Awaitable[JSONResponse]]:
+_Handler = Callable[[Request], Awaitable[JSONResponse]]
+
+
+def _endpoint(fn: _Handler) -> _Handler:
     @functools.wraps(fn)
     async def wrapper(request: Request) -> JSONResponse:
         try:
