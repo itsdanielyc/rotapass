@@ -324,15 +324,19 @@ steps, in this order:
    saved a refreshed record meanwhile: re-read that user's record and
    rekey it again, until the write succeeds. A record that is simply
    overwritten, in either direction, can be left below the new floor
-   and be locked out by step 3. Rekey brings each record forward with the
+   and be locked out by step 3. **Then run the pass again over the
+   whole table, and repeat until a pass changes nothing.** Rekeying a
+   record that is already current returns it unchanged, so a repeat
+   pass is cheap, and it catches rows a registration inserted (or a
+   password change saved) with a record minted before the rotate. Rekey brings each record forward with the
    public tokens and then recreates it, keylessly from the password's
    point of view, as a fresh record *created at the current epoch* —
    `/v1/apply` alone is not enough, because it leaves the creation
    epoch unchanged. Rekey also resets the accumulated update noise
    (subject to the 16-rotation age limit below).
-3. **Retire the old creation epochs.** Only once the rekey pass has
-   finished — every record written back, no `failed` entries left
-   unaccounted for — call
+3. **Retire the old creation epochs.** Only once a rekey pass has
+   changed nothing — every record written back, no `failed` entries
+   left unaccounted for — call
    `POST /v1/retire {"before_epoch": <new epoch>}` with the admin token
    (or run `uv run rotapass retire --state … --before-epoch <new epoch>`
    offline). Records created below that epoch are then rejected by

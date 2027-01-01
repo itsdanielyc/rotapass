@@ -307,6 +307,17 @@ unconditional `UPDATE` can overwrite a newer rekeyed record with an
 older refreshed one if the save is delayed past a rotate → rekey →
 retire, locking that user out.
 
+The same applies to registration:
+
+- **Password change** (register for an existing user): save with the
+  same compare-and-swap, against the record the user had when the
+  change began. If zero rows changed, discard the new record and call
+  register again (it mints at the then-current epoch), then try again.
+- **New user:** insert the record before you tell the user they are
+  registered. A new row has nothing to compare against, so the rekey
+  pass itself must catch late inserts — see "Rotating keys" in
+  `docs/keyholder.md` (repeat the pass until it changes nothing).
+
 ### Node.js (fetch)
 
 Needs Node 18 or newer (for the built-in `fetch`). The snippet below
