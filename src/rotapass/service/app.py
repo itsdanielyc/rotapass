@@ -24,9 +24,10 @@ import logging
 import os
 import threading
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import Any, TypeVar
 
 from starlette.applications import Starlette
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
@@ -144,6 +145,71 @@ def _rekey_one(text: str, snap: KeystoreSnapshot) -> str | None:
         return None
 
 
+_T = TypeVar("_T")
+
+
+async def _at_stable_snapshot(
+    keystore: Keystore, work: Callable[[KeystoreSnapshot], Awaitable[_T]]
+) -> tuple[KeystoreSnapshot, _T]:
+    """Run ``work(snap)`` and return its result only if the key state did
+    not change while it ran.
+
+    ``work`` must do all of its computation, including any envelope
+    encoding, so the recheck happens as late as possible: a record handed
+    out is at the snapshot epoch and at or above its floor at the moment
+    of the final check.  If the epoch or the floor changed, the work is
+    redone at the new snapshot (up to 3 tries), then 503 + Retry-After.
+    """
+    for _ in range(3):
+        snap = keystore.snapshot()
+        result = await work(snap)
+        now = keystore.snapshot()
+        if now.epoch == snap.epoch and now.min_creation_epoch == snap.min_creation_epoch:
+            return snap, result
+    raise ApiError(503, "key state is changing; retry", headers={"Retry-After": "1"})
+
+
+def _apply_envelopes(records: list[str], snap: KeystoreSnapshot) -> tuple[list[str], list[int]]:
+    """Bring envelopes to ``snap.epoch`` with public tokens only.
+
+    Returns ``(records, failed)``: entries that cannot be moved --
+    unparsable, a future envelope epoch, an inconsistent creation epoch,
+    or a creation epoch below the retire floor -- come back unchanged
+    and are listed in ``failed``.  Only ``snap.epoch``/``snap.tokens``
+    are used here, never the secret.
+    """
+    moved = apply_tokens_to_envelopes(records, snap.tokens, snap.epoch)
+    out: list[str] = []
+    failed: list[int] = []
+    for idx, text in enumerate(records):
+        moved_text = moved[idx]
+        try:
+            env = decode_envelope(text)
+        except ValueError:
+            out.append(text)
+            failed.append(idx)
+            continue
+        creation = record_creation_epoch(env.record)
+        if (
+            creation is None
+            or env.epoch > snap.epoch
+            or creation > env.epoch
+            or creation > snap.epoch
+            or creation < snap.min_creation_epoch
+            or not isinstance(moved_text, str)
+        ):
+            out.append(text)
+            failed.append(idx)
+            continue
+        if env.epoch < snap.epoch and moved_text == text:
+            # Parsable and live, but token application could not move it.
+            out.append(text)
+            failed.append(idx)
+            continue
+        out.append(moved_text)
+    return out, failed
+
+
 def _rekey_envelopes(records: list[str], snap: KeystoreSnapshot) -> tuple[list[str], list[int]]:
     out: list[str] = []
     failed: list[int] = []
@@ -255,6 +321,18 @@ def _token_matches(presented: str | None, expected: str) -> bool:
     return hmac.compare_digest(presented.encode("utf-8"), expected.encode("utf-8"))
 
 
+async def _json_http_error(request: Request, exc: Exception) -> JSONResponse:
+    """Framework errors (unknown path, wrong method, ...) as JSON, like
+    every other response body, keeping the status and any headers
+    (e.g. ``Allow`` on a 405)."""
+    detail = getattr(exc, "detail", None)
+    message = detail if isinstance(detail, str) and detail else "error"
+    status_code = getattr(exc, "status_code", 500)
+    raw_headers = getattr(exc, "headers", None)
+    headers = {k: v for k, v in raw_headers.items()} if raw_headers else None
+    return JSONResponse({"error": message}, status_code=status_code, headers=headers)
+
+
 _Handler = Callable[[Request], Awaitable[JSONResponse]]
 
 
@@ -320,16 +398,21 @@ def create_app(
             }
         )
 
-    async def mint(uid: bytes, x: bytes) -> tuple[KeystoreSnapshot, bytes]:
-        """Create a fresh record at the latest epoch. Re-checks the retire
-        floor after minting, so a retire that lands meanwhile can never
-        make us return an already-retired record."""
-        for _ in range(3):
-            snap = keystore.snapshot()
+    async def mint(
+        uid: bytes, x: bytes, encode: Callable[[KeystoreSnapshot, bytes], str]
+    ) -> tuple[KeystoreSnapshot, str]:
+        """Create and encode a fresh record at the latest epoch.
+
+        The encoding happens inside the stable-snapshot work, so a
+        rotate/retire landing after protection but before the response
+        can never make us return a stale-epoch or already-retired record.
+        """
+
+        async def work(snap: KeystoreSnapshot) -> str:
             record = await asyncio.to_thread(_protect, snap.key, uid, x)
-            if keystore.snapshot().min_creation_epoch <= snap.epoch:
-                return snap, record
-        raise ApiError(503, "key state is changing; retry", headers={"Retry-After": "1"})
+            return encode(snap, record)
+
+        return await _at_stable_snapshot(keystore, work)
 
     @_endpoint
     async def register(request: Request) -> JSONResponse:
@@ -339,8 +422,11 @@ def create_app(
         password = _field_bytes(data, "password", _MAX_PASSWORD_BYTES)
         salt = os.urandom(SALT_LEN)
         x = await _argon(password, salt, argon_params, limiter)
-        snap, record = await mint(uid, x)
-        envelope = encode_envelope(snap.epoch, argon_params, salt, record)
+        _snap, envelope = await mint(
+            uid,
+            x,
+            lambda snap, record: encode_envelope(snap.epoch, argon_params, salt, record),
+        )
         return JSONResponse({"record": envelope})
 
     @_endpoint
@@ -408,8 +494,11 @@ def create_app(
                 fresh_x = await _argon(password, salt, params, limiter)
             else:
                 salt, params, fresh_x = env.salt, env.params, x
-            snap, fresh_record = await mint(uid, fresh_x)
-            refreshed = encode_envelope(snap.epoch, params, salt, fresh_record)
+            _snap, refreshed = await mint(
+                uid,
+                fresh_x,
+                lambda snap, fresh_record: encode_envelope(snap.epoch, params, salt, fresh_record),
+            )
         except ApiError as exc:
             # 503 = limiter busy or mint retries exhausted: expected, not an error.
             if exc.status != 503:
@@ -443,22 +532,24 @@ def create_app(
         require_api(request)
         data = await _read_json_object(request, _APPLY_BODY_LIMIT)
         records = _validate_envelope_entries(data.get("records"))
-        snap = keystore.snapshot()
-        updated = await asyncio.to_thread(apply_tokens_to_envelopes, records, snap.tokens, snap.epoch)
-        return JSONResponse({"records": updated})
+
+        async def work(snap: KeystoreSnapshot) -> tuple[list[str], list[int]]:
+            return await asyncio.to_thread(_apply_envelopes, records, snap)
+
+        _snap, (updated, failed) = await _at_stable_snapshot(keystore, work)
+        return JSONResponse({"records": updated, "failed": failed})
 
     @_endpoint
     async def rekey(request: Request) -> JSONResponse:
         require_api(request)
         data = await _read_json_object(request, _APPLY_BODY_LIMIT)
         records = _validate_envelope_entries(data.get("records"))
-        for _ in range(3):
-            snap = keystore.snapshot()
-            updated, failed = await asyncio.to_thread(_rekey_envelopes, records, snap)
-            # A retire that landed mid-batch could leave these below the floor.
-            if keystore.snapshot().min_creation_epoch <= snap.epoch:
-                return JSONResponse({"records": updated, "failed": failed})
-        raise ApiError(503, "key state is changing; retry", headers={"Retry-After": "1"})
+
+        async def work(snap: KeystoreSnapshot) -> tuple[list[str], list[int]]:
+            return await asyncio.to_thread(_rekey_envelopes, records, snap)
+
+        _snap, (updated, failed) = await _at_stable_snapshot(keystore, work)
+        return JSONResponse({"records": updated, "failed": failed})
 
     @_endpoint
     async def tokens(request: Request) -> JSONResponse:
@@ -507,7 +598,12 @@ def create_app(
             Route("/v1/rekey", rekey, methods=["POST"]),
             Route("/v1/tokens", tokens, methods=["GET"]),
             Route("/v1/retire", retire, methods=["POST"]),
-        ]
+        ],
+        exception_handlers={
+            404: _json_http_error,
+            405: _json_http_error,
+            StarletteHTTPException: _json_http_error,
+        },
     )
     app.state.keystore = keystore
     app.state.argon_params = argon_params
