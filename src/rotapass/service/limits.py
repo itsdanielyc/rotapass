@@ -231,18 +231,23 @@ class LoginLimiter:
         self._evict_pairs()
 
     def _evict_pairs(self) -> None:
-        # Among the 16 oldest entries, evict the least valuable: an
-        # untrusted pair before a trusted one, and a pair with nothing in
-        # flight before one in use.  Ties go to the oldest such entry.
+        # Among the 16 oldest entries, evict the least valuable pair with
+        # nothing in flight: untrusted before trusted, ties to the oldest.
+        # A pair with an attempt in flight is never evicted (its slot must
+        # stay visible so the bypass stays single-flight); if all 16 are in
+        # flight the table may briefly exceed its bound, by at most the
+        # number of concurrent attempts.
         while len(self._pairs) > self.max_entries:
             victim_key: bytes | None = None
-            victim_score: tuple[bool, bool] | None = None
+            victim_trusted = True
             for key, pair in itertools.islice(self._pairs.items(), _EVICT_SCAN):
-                score = (pair.trusted, pair.inflight > 0)
-                if victim_score is None or score < victim_score:
+                if pair.inflight > 0:
+                    continue
+                if victim_key is None or (victim_trusted and not pair.trusted):
                     victim_key = key
-                    victim_score = score
-            assert victim_key is not None
+                    victim_trusted = pair.trusted
+            if victim_key is None:
+                return
             del self._pairs[victim_key]
 
     def begin_verify(self, user: bytes, client: bytes | None) -> VerifyAttempt | int:
@@ -351,9 +356,10 @@ class LoginLimiter:
             bucket.inflight = max(0, bucket.inflight - 1)
         if success:
             # Refill to full minus the reserved attempts still in flight:
-            # those settle normally afterwards and are not forgiven.  At
-            # most F can be in flight, so this is never negative.
-            bucket.tokens = float(self.login_failures - bucket.inflight)
+            # those settle normally afterwards and are not forgiven.  More
+            # than F can be in flight when attempts span refill periods, so
+            # clamp at zero.
+            bucket.tokens = float(max(0, self.login_failures - bucket.inflight))
             bucket.updated = now
         elif refund and attempt.reserved:
             bucket.tokens = min(float(self.login_failures), bucket.tokens + 1.0)

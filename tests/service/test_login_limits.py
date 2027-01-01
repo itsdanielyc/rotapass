@@ -994,3 +994,39 @@ def test_attempt_begun_before_trust_cannot_free_a_bypass_slot(settle_x):
             pass
     second = limiter.begin_verify(b"alice", b"mine")
     assert isinstance(second, int), "a second concurrent bypass from the same pair"
+
+
+def test_pair_with_attempt_in_flight_is_never_evicted():
+    # Reviewer's sequence: evicting the pair while its bypass is in flight,
+    # then recreating it by a success, must not allow a second bypass.
+    limiter = _bare_limiter(2, max_entries=16)
+    s = _begin(limiter, b"alice", b"mine")  # begun before the pair is trusted
+    limiter.record_success(_begin(limiter, b"alice", b"mine"))
+    _fail(limiter, b"alice", b"attacker")  # bucket empty
+    b1 = _begin(limiter, b"alice", b"mine")
+    assert b1.bypass
+    held = []
+    for i in range(15):  # decoy trusted pairs, each with an attempt held open
+        user = f"decoy{i}".encode()
+        limiter.record_success(_begin(limiter, user, b"c"))
+        held.append(_begin(limiter, user, b"c"))
+    limiter.record_success(_begin(limiter, b"trigger", b"c"))  # table overflows
+    limiter.record_success(s)  # refills; must not recreate a fresh pair slot
+    _fail(limiter, b"alice", b"attacker")
+    _fail(limiter, b"alice", b"attacker")  # bucket empty again
+    assert isinstance(limiter.begin_verify(b"alice", b"mine"), int)
+    for attempt in held:
+        attempt.refund()
+    limiter.record_failure(b1)
+
+
+def test_success_refill_clamps_at_zero_when_attempts_span_refills():
+    clock = FakeClock()
+    limiter = _bare_limiter(2, clock=clock)
+    first = [_begin(limiter, b"alice", None) for _ in range(2)]
+    clock.advance(120)  # refilled while both are still in flight
+    second = [_begin(limiter, b"alice", None) for _ in range(2)]
+    limiter.record_success(first[0])
+    for attempt in [first[1], *second]:
+        limiter.record_failure(attempt)
+    assert limiter.begin_verify(b"alice", None) == 60
