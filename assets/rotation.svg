@@ -18,7 +18,7 @@
   <text x="60" y="186" font-size="14" fill="#1e293b">New key, new epoch.</text>
   <text x="60" y="208" font-size="14" fill="#1e293b">A public update is issued.</text>
   <text x="60" y="244" font-size="14" fill="#1e293b">Old records still log in</text>
-  <text x="60" y="266" font-size="14" fill="#1e293b">and are refreshed at login.</text>
+  <text x="60" y="266" font-size="14" fill="#1e293b">and usually refresh at login.</text>
 
   <line x1="306" y1="200" x2="344" y2="200" stroke="#0891b2" stroke-width="3" marker-end="url(#a)"/>
 
@@ -43,8 +43,9 @@
   <text x="718" y="148" font-size="12" fill="#64748b">admin token</text>
   <text x="680" y="186" font-size="14" fill="#1e293b">Records made under the</text>
   <text x="680" y="208" font-size="14" fill="#1e293b">old keys stop working.</text>
-  <text x="680" y="244" font-size="14" fill="#1e293b">A leaked old key is now</text>
-  <text x="680" y="266" font-size="14" fill="#1e293b">useless against them.</text>
+  <text x="680" y="244" font-size="14" fill="#1e293b">A leaked old key can't attack</text>
+  <text x="680" y="266" font-size="14" fill="#1e293b">current records; old database</text>
+  <text x="680" y="288" font-size="14" fill="#1e293b">backups stay at risk.</text>
 
   <!-- warnings -->
   <rect x="40" y="320" width="880" height="74" rx="10" fill="#fffbeb"/>

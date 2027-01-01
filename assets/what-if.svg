@@ -32,8 +32,8 @@
     <rect x="40" y="0" width="6" height="68" rx="3" fill="#16a34a"/>
     <text x="60" y="30" font-size="15" font-weight="700" fill="#0f172a">An old key leaks</text>
     <text x="60" y="50" font-size="13" fill="#475569">one you have since rotated away</text>
-    <text x="340" y="30" font-size="14" fill="#1e293b">Can't work out the new key. Only records</text>
-    <text x="340" y="50" font-size="14" fill="#1e293b">not yet moved to the new key are exposed.</text>
+    <text x="340" y="30" font-size="14" fill="#1e293b">Can't work out the new key. Records made</text>
+    <text x="340" y="50" font-size="14" fill="#1e293b">under it stay at risk until rekeyed.</text>
     <text x="680" y="30" font-size="14" fill="#1e293b">Rekey every record, then</text>
     <text x="680" y="50" font-size="14" fill="#1e293b">retire the old key.</text>
   </g>
@@ -44,9 +44,9 @@
     <rect x="40" y="0" width="6" height="68" rx="3" fill="#d97706"/>
     <text x="60" y="30" font-size="15" font-weight="700" fill="#0f172a">Your app server is broken into</text>
     <text x="60" y="50" font-size="13" fill="#475569">or its rotapass API token is stolen</text>
-    <text x="340" y="30" font-size="14" fill="#1e293b">Can try guesses online (10 per user, then</text>
-    <text x="340" y="50" font-size="14" fill="#1e293b">one a minute) and see passwords typed in.</text>
-    <text x="680" y="30" font-size="14" fill="#1e293b">Fix the break-in, replace
+    <text x="340" y="30" font-size="14" fill="#1e293b">Online guesses (10 per user, then one a</text>
+    <text x="340" y="50" font-size="14" fill="#1e293b">minute); a broken-in app sees passwords.</text>
+    <text x="680" y="30" font-size="14" fill="#1e293b">Fix the break-in, replace</text>
     <text x="680" y="50" font-size="14" fill="#1e293b">the API token, restart.</text>
   </g>
 
@@ -82,8 +82,8 @@
     <text x="60" y="50" font-size="13" fill="#475569">state file + master key, or the live server</text>
     <text x="340" y="30" font-size="14" fill="#1e293b">With your database too: can guess offline,</text>
     <text x="340" y="50" font-size="14" fill="#1e293b">slowed only by Argon2id. Old keys exposed.</text>
-    <text x="680" y="30" font-size="14" fill="#1e293b">Rotate, rekey, retire at once.</text>
-    <text x="680" y="50" font-size="14" fill="#1e293b">Reset any record you can't rekey.</text>
+    <text x="680" y="30" font-size="14" fill="#1e293b">Rotate, rekey, retire at once;</text>
+    <text x="680" y="50" font-size="14" fill="#1e293b">reset rows changed while exposed.</text>
   </g>
 
   <!-- row 7 red -->
@@ -92,8 +92,8 @@
     <rect x="40" y="0" width="6" height="68" rx="3" fill="#dc2626"/>
     <text x="60" y="30" font-size="15" font-weight="700" fill="#0f172a">The state file or master key is lost</text>
     <text x="60" y="50" font-size="13" fill="#475569">disk failure, deleted by mistake</text>
-    <text x="340" y="30" font-size="14" fill="#1e293b">No attacker needed: nobody can log in.</text>
-    <text x="340" y="50" font-size="14" fill="#1e293b">There is no way to recover them.</text>
+    <text x="340" y="30" font-size="14" fill="#1e293b">No attacker needed: after a restart,</text>
+    <text x="340" y="50" font-size="14" fill="#1e293b">nobody can log in.</text>
     <text x="680" y="30" font-size="14" fill="#1e293b">Restore from separate, tested</text>
     <text x="680" y="50" font-size="14" fill="#1e293b">backups, or every user resets.</text>
   </g>

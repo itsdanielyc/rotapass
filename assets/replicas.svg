@@ -39,8 +39,8 @@
   <text x="795" y="146" text-anchor="middle" font-size="12" font-family="ui-monospace, Consolas, monospace" fill="#475569">rotapass serve --replica</text>
   <text x="690" y="182" font-size="14" fill="#1e293b">• read only, no lock</text>
   <text x="690" y="206" font-size="14" fill="#1e293b">• pick up key changes</text>
-  <text x="704" y="228" font-size="14" fill="#1e293b">within a second</text>
-  <text x="690" y="252" font-size="14" fill="#1e293b">• rotate / retire → 409</text>
+  <text x="704" y="228" font-size="14" fill="#1e293b">within a second (default)</text>
+  <text x="690" y="252" font-size="14" fill="#1e293b">• admin rotate / retire → 409</text>
 
   <line x1="666" y1="185" x2="589" y2="185" stroke="#475569" stroke-width="2" marker-end="url(#a)"/>
   <text x="628" y="175" text-anchor="middle" font-size="12" fill="#334155">read</text>
@@ -50,5 +50,5 @@
   <text x="60" y="346" font-size="14" fill="#1e293b"><tspan font-weight="700">All copies answer logins and sign-ups</tspan> and need the same master key.</text>
   <text x="60" y="372" font-size="14" fill="#1e293b"><tspan font-weight="700">A replica never goes backwards.</tspan> If the file looks older or broken, it keeps its last good copy and</text>
   <text x="60" y="392" font-size="14" fill="#1e293b">/v1/health reports "stale". Alert on that and take the replica out of service.</text>
-  <text x="60" y="418" font-size="14" fill="#1e293b"><tspan font-weight="700">Login limits are per copy:</tspan> with N copies a user gets N × 10 tries. Route each user to one copy to keep 10.</text>
+  <text x="60" y="418" font-size="14" fill="#1e293b"><tspan font-weight="700">Login limits are per copy:</tspan> with N copies a user gets N × the limit. Route each user to one copy to keep it.</text>
 </svg>

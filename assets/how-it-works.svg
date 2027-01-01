@@ -16,15 +16,15 @@
   <text x="135" y="172" text-anchor="middle" font-size="14" fill="#334155">per user</text>
   <rect x="62" y="190" width="146" height="30" rx="6" fill="#e2e8f0"/>
   <text x="135" y="210" text-anchor="middle" font-size="13" font-family="ui-monospace, Consolas, monospace" fill="#334155">rpv2.Kd81qX…</text>
-  <text x="135" y="250" text-anchor="middle" font-size="14" fill="#334155">useless to a thief</text>
-  <text x="135" y="270" text-anchor="middle" font-size="14" fill="#334155">on its own</text>
+  <text x="135" y="250" text-anchor="middle" font-size="14" fill="#334155">can't be cracked</text>
+  <text x="135" y="270" text-anchor="middle" font-size="14" fill="#334155">offline on its own</text>
 
   <!-- App -->
   <rect x="350" y="86" width="190" height="200" rx="12" fill="#f8fafc" stroke="#cbd5e1" stroke-width="2"/>
   <text x="445" y="120" text-anchor="middle" font-size="17" font-weight="700" fill="#0f172a">Your app</text>
   <text x="445" y="152" text-anchor="middle" font-size="14" fill="#334155">any language,</text>
   <text x="445" y="172" text-anchor="middle" font-size="14" fill="#334155">plain HTTP + JSON</text>
-  <text x="445" y="230" text-anchor="middle" font-size="14" fill="#334155">never handles a</text>
+  <text x="445" y="230" text-anchor="middle" font-size="14" fill="#334155">never sees a raw</text>
   <text x="445" y="250" text-anchor="middle" font-size="14" fill="#334155">hash or a key</text>
 
   <!-- rotapass -->

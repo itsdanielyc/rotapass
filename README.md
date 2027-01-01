@@ -48,7 +48,7 @@ the hard part:
 
 rotapass is our answer. It is post-quantum and rotates with **one public
 update for every record**. No passwords are needed, no users are involved,
-and whoever applies the update learns nothing. Updates are one-way: an old
+and whoever applies the update learns no password or key. Updates are one-way: an old
 key plus the update does not give the new key. Logins recompute the record
 exactly and compare bytes, so a tampered record can't be used to probe the
 key. And because it is a small HTTP service, any app in any language can use

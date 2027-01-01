@@ -28,8 +28,8 @@
   <text x="640" y="195" text-anchor="middle" font-size="14" fill="#1e293b"><tspan font-weight="700" fill="#0891b2">2 </tspan>verify: user + password + record</text>
   <!-- 3 -->
   <line x1="796" y1="250" x2="484" y2="250" stroke="#475569" stroke-width="2" marker-end="url(#a)"/>
-  <text x="640" y="240" text-anchor="middle" font-size="14" fill="#1e293b"><tspan font-weight="700" fill="#0891b2">3 </tspan>ok: true, plus an updated record</text>
-  <text x="640" y="272" text-anchor="middle" font-size="12" fill="#64748b">(only after a key change or new Argon2 settings)</text>
+  <text x="640" y="240" text-anchor="middle" font-size="14" fill="#1e293b"><tspan font-weight="700" fill="#0891b2">3 </tspan>ok: true, maybe with an updated record</text>
+  <text x="640" y="272" text-anchor="middle" font-size="12" fill="#64748b">(updated only after a key change or new Argon2 settings)</text>
   <!-- 4 -->
   <line x1="476" y1="310" x2="164" y2="310" stroke="#475569" stroke-width="2" marker-end="url(#a)"/>
   <text x="320" y="300" text-anchor="middle" font-size="14" fill="#1e293b"><tspan font-weight="700" fill="#0891b2">4 </tspan>save it, only if unchanged</text>

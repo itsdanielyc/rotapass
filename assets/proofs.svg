@@ -30,5 +30,5 @@
     <text x="552" y="340" fill="#475569">not promised</text>
   </g>
 
-  <text x="40" y="410" font-size="14" fill="#1e293b"><tspan font-weight="700">CI rebuilds the proofs</tspan> and fails on any unfinished proof (sorry), extra axiom or native_decide.</text>
+  <text x="40" y="410" font-size="14" fill="#1e293b"><tspan font-weight="700">CI rebuilds the proofs</tspan> and fails on any unfinished proof (sorry or admit), any axiom, or native_decide.</text>
 </svg>

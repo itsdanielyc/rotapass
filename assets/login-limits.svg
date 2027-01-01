@@ -1,7 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 430" width="960" height="430" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" role="img" aria-labelledby="t d">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 456" width="960" height="456" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" role="img" aria-labelledby="t d">
   <title id="t">Login attempt limits</title>
   <desc id="d">Each user has ten login tokens. A wrong password spends one, a right password refills them, and one comes back every minute. When an attacker empties the bucket, the real user can still log in from a device that has logged in before.</desc>
-  <rect x="1" y="1" width="958" height="428" rx="16" fill="#ffffff" stroke="#e2e8f0" stroke-width="2"/>
+  <rect x="1" y="1" width="958" height="454" rx="16" fill="#ffffff" stroke="#e2e8f0" stroke-width="2"/>
   <text x="40" y="50" font-size="22" font-weight="700" fill="#0f172a">Login attempt limits</text>
   <text x="40" y="76" font-size="14" fill="#475569">Default settings shown; all of them can be changed.</text>
 
@@ -31,12 +31,13 @@
   <text x="660" y="132" font-size="16" font-weight="700" fill="#0f172a">The real user still gets in</text>
   <rect x="660" y="150" width="240" height="30" rx="15" fill="#16a34a"/>
   <text x="780" y="170" text-anchor="middle" font-size="13" font-weight="700" fill="#ffffff">trusted device: let through</text>
-  <text x="660" y="210" font-size="14" fill="#1e293b">From a device or address that</text>
+  <text x="660" y="210" font-size="14" fill="#1e293b">From the same client id that</text>
   <text x="660" y="234" font-size="14" fill="#1e293b">logged this user in before,</text>
   <text x="660" y="258" font-size="14" fill="#1e293b">with no wrong password since.</text>
   <text x="660" y="294" font-size="14" fill="#1e293b">One try at a time; a wrong</text>
-  <text x="660" y="316" font-size="14" fill="#1e293b">password removes the trust.</text>
+  <text x="660" y="316" font-size="14" fill="#1e293b">password or a restart ends it.</text>
 
-  <text x="40" y="366" font-size="14" fill="#1e293b"><tspan font-weight="700">Guaranteed ceiling:</tspan> 10 wrong guesses, plus one per device the user has logged in from; after that, one a minute.</text>
+  <text x="40" y="366" font-size="14" fill="#1e293b"><tspan font-weight="700">Ceiling, per copy of rotapass:</tspan> 10 wrong guesses plus one per trusted device, then one a minute.</text>
   <text x="40" y="392" font-size="14" fill="#1e293b"><tspan font-weight="700">Your app passes the client id</tspan> (the user's IP or a device id): rotapass only ever sees your app server.</text>
+  <text x="40" y="418" font-size="14" fill="#1e293b"><tspan font-weight="700">Limits live in memory:</tspan> they reset when rotapass restarts.</text>
 </svg>
