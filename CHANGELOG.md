@@ -20,6 +20,19 @@ change the stored record format.
 - Python 3.10 or newer is supported (was 3.14 only).
 
 ### Added
+- Read-only replicas (`rotapass serve --replica`): any number of replica
+  processes can share the primary's state file (no state lock, no
+  writes). Each request stats the file and reloads it when the primary
+  changed it, re-reading and hashing it at least once per
+  `--replica-check-seconds` (default 1.0) so same-size changes whose
+  stat does not move are still noticed; rotations and retires are
+  picked up automatically;
+  rotate/retire on a replica answer `409 {"error": "read-only replica"}`.
+  A replica that cannot reload (corrupt file, wrong master key) or that
+  would move epoch/floor backwards keeps its last good snapshot and
+  reports `"state": "stale"` (with `"error"`) on `/v1/health`, which also
+  gains a `"role"` field. See docs/keyholder.md, "Running more than one
+  copy".
 - Tamper-evident key-change log (`<state>.log`): every `init`, `rotate`,
   `retire` and `change-master-key` (HTTP or CLI) appends one HMAC-chained
   event recording the resulting epoch/floor and path, with the head

@@ -10,6 +10,10 @@ rotate/retire/events.  The
 tokens are distinct shared secrets held by the calling application; the
 service is meant to run on a loopback/private network, behind TLS if it
 is reachable over a network at all.
+
+``create_app(..., replica=True)`` runs a read-only replica: it shares
+the primary's state file, reloads it when the file changes, and refuses
+rotate/retire with 409.
 """
 
 from __future__ import annotations
@@ -29,6 +33,7 @@ from typing import Any, TypeVar
 
 from starlette.applications import Starlette
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.middleware import Middleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
@@ -360,6 +365,27 @@ def _endpoint(fn: _Handler) -> _Handler:
     return wrapper
 
 
+class _ReplicaRefreshMiddleware:
+    """Before each HTTP request, let a replica keystore reload the state
+    file if the primary changed it.  Installed unconditionally (a no-op
+    for a primary), so enabling replica mode on the keystore after
+    ``create_app`` still refreshes — the app and the keystore cannot
+    disagree about the role.  The check (one ``os.stat``, a read+hash
+    only when the stat moved or the check interval elapsed) runs in a
+    thread.  While a reload is in progress, or when one is due, a request
+    waits for it rather than answer from an older snapshot; otherwise it
+    costs one ``os.stat``.  ``refresh_from_disk`` never raises."""
+
+    def __init__(self, app: Any, keystore: Keystore) -> None:
+        self._app = app
+        self._keystore = keystore
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope.get("type") == "http" and self._keystore.is_replica:
+            await asyncio.to_thread(self._keystore.refresh_from_disk)
+        await self._app(scope, receive, send)
+
+
 def create_app(
     keystore: Keystore,
     *,
@@ -373,6 +399,8 @@ def create_app(
     client_refill_seconds: float = 1,
     clock: Callable[[], float] = time.monotonic,
     limiter_max_entries: int = 100_000,
+    replica: bool = False,
+    replica_check_seconds: float = 1.0,
 ) -> Starlette:
     for name, token in (("api token", api_token), ("admin token", admin_token)):
         if not isinstance(token, str) or len(token) < _MIN_TOKEN_CHARS:
@@ -392,6 +420,10 @@ def create_app(
         clock=clock,
         max_entries=limiter_max_entries,
     )
+    if replica:
+        # The app clock drives both the login limiter and the replica's
+        # periodic content-hash check.
+        keystore.enable_replica(check_seconds=replica_check_seconds, clock=clock)
 
     def require_api(request: Request) -> None:
         if not _token_matches(_presented_token(request), api_token):
@@ -413,14 +445,22 @@ def create_app(
 
     @_endpoint
     async def health(request: Request) -> JSONResponse:
+        # One snapshot object: role, state, epoch, floor and error can
+        # never be paired across a reload.
         snap = keystore.snapshot()
-        return JSONResponse(
-            {
-                "status": "ok",
-                "epoch": snap.epoch,
-                "min_creation_epoch": snap.min_creation_epoch,
-            }
-        )
+        body: dict[str, Any] = {
+            "status": "ok",
+            "epoch": snap.epoch,
+            "min_creation_epoch": snap.min_creation_epoch,
+            "role": "replica" if snap.is_replica else "primary",
+        }
+        if snap.is_replica:
+            # A stale replica still answers 200 (with its last good epoch)
+            # so load balancers can decide; operators should alert on it.
+            body["state"] = "stale" if snap.replica_error else "current"
+            if snap.replica_error:
+                body["error"] = snap.replica_error
+        return JSONResponse(body)
 
     async def mint(
         uid: bytes, x: bytes, encode: Callable[[KeystoreSnapshot, bytes], str]
@@ -575,6 +615,8 @@ def create_app(
     @_endpoint
     async def rotate(request: Request) -> JSONResponse:
         require_admin(request)
+        if keystore.is_replica:
+            raise ApiError(409, "read-only replica")
         await _read_json_object(request, _BODY_LIMIT, allow_empty=True)
         try:
             new_key = await asyncio.to_thread(keystore.rotate, "http")
@@ -623,6 +665,8 @@ def create_app(
     @_endpoint
     async def retire(request: Request) -> JSONResponse:
         require_admin(request)
+        if keystore.is_replica:
+            raise ApiError(409, "read-only replica")
         data = await _read_json_object(request, _BODY_LIMIT)
         before_epoch = data.get("before_epoch")
         if type(before_epoch) is not int:
@@ -678,6 +722,7 @@ def create_app(
             405: _json_http_error,
             StarletteHTTPException: _json_http_error,
         },
+        middleware=[Middleware(_ReplicaRefreshMiddleware, keystore=keystore)],
     )
     app.state.keystore = keystore
     app.state.argon_params = argon_params

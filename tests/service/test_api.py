@@ -74,12 +74,13 @@ def test_create_app_rejects_bad_tokens(tmp_path):
 def test_health_needs_no_token(svc):
     r = svc.client.get("/v1/health")
     assert r.status_code == 200
-    assert r.json() == {"status": "ok", "epoch": 0, "min_creation_epoch": 0}
+    assert r.json() == {"status": "ok", "epoch": 0, "min_creation_epoch": 0, "role": "primary"}
     rotate(svc.client)
     assert svc.client.get("/v1/health").json() == {
         "status": "ok",
         "epoch": 1,
         "min_creation_epoch": 0,
+        "role": "primary",
     }
 
 

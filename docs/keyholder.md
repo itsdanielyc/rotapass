@@ -65,9 +65,11 @@ if the two tokens are equal, if the master key is missing, or if the
 state file cannot be decrypted with it (wrong master key or corrupt
 file). Before `serve`, check state with `rotapass status --state …`
 (prints epoch, token count and `min_creation_epoch` only). Only one
-process may hold a state file at a time: `serve` and the offline
+primary process may write a state file at a time: `serve` and the offline
 `init`/`rotate`/`retire`/`change-master-key` commands hold an interprocess lock
-(`<state>.lock`) and a second holder refuses to start.
+(`<state>.lock`) and a second holder refuses to start. The exception is
+read-only replicas (`serve --replica`), which take no lock and never
+write — see "Running more than one copy" below.
 
 The service speaks plain HTTP. Run it on loopback or a private network,
 or behind a TLS-terminating proxy you control — the bearer tokens (and
@@ -246,8 +248,10 @@ a separate, offline operation from epoch rotation below — it changes only
 which key encrypts the state file, not epochs, secrets, tokens, or user
 records, so no rekey pass is needed for it:
 
-1. Stop the service (`change-master-key` takes the state lock and refuses
-   to run while `serve` holds it).
+1. Stop the primary service (`change-master-key` takes the state lock and
+   refuses to run while a primary `serve` holds it. Replicas take no
+   lock, so they do not block the command — but they must be restarted
+   with the new key afterwards, see step 4).
 2. Configure the *current* key exactly as usual, plus the *new* key under
    the `ROTAPASS_NEW_` prefix — `ROTAPASS_NEW_MASTER_KEY`,
    `ROTAPASS_NEW_MASTER_KEY_FILE`, or `ROTAPASS_NEW_MASTER_KEY_COMMAND`
@@ -264,7 +268,11 @@ records, so no rekey pass is needed for it:
    new file loads with the new key, and prints both backup paths before
    exiting 0.
 4. Start the service again with **only the new key** configured as its
-   master-key source.
+   master-key source. Restart every replica with the new key right
+   after the change (stop them for the change, or restart them
+   immediately): a replica left on the old key keeps serving its old
+   snapshot and reports `"state": "stale"` on `/v1/health` until it is
+   restarted with the new key.
 5. Keep the `.bak` files until a restore test passes (copy them plus
    the old key to a spare host, start the service, and verify a known
    user), then delete them — the state backup is a full copy of the old
@@ -341,6 +349,73 @@ rotation: each request works on one immutable snapshot of the key
 (epoch, tokens, retirement floor and secret together). Old tokens stay
 in the state file — they are still needed to bring records forward and
 to re-derive older secrets during verification/rekey.
+
+## Running more than one copy
+
+Run one primary `serve` (exactly as above: it holds the state lock and
+is the only writer) plus any number of replicas,
+`serve --replica --state …`, all sharing the same state file (for
+example on a shared volume), for capacity or availability. A replica
+needs the same master key as the primary, takes **no** state lock, and
+never writes the state file or the key-change log. It answers
+register, verify, apply, rekey, tokens, health and events;
+`POST /v1/rotate` and `POST /v1/retire` on a replica answer
+`409 {"error": "read-only replica"}` (after authentication, so an
+unauthenticated caller still gets `401`). The offline
+`rotate`/`retire`/`change-master-key` commands still take the lock, so
+they refuse while the primary runs but are allowed while only replicas
+run; replicas pick up their result just like a primary's.
+
+Before each request a replica stats the state file (mtime, size, inode
+where available — one stat, the fast path). When that stat differs
+from the last read it hashed, it reads the file once, hashes those
+bytes (SHA-256) and decrypts *the same bytes*, then swaps in the new
+snapshot and log head if they validate. Because a stat tuple alone can
+miss a change — a same-size retire on a filesystem with coarse mtime
+resolution, a reused/zero inode, an mtime-preserving copy — the replica
+also re-reads and re-hashes the file at least once every
+`--replica-check-seconds` (default 1.0, minimum 0.1). Because the
+primary replaces the file atomically, a replica sees either the
+complete old file or the complete new one, and the hash and stat it
+stores are those of the one read it loaded from.
+
+**The freshness bound, plainly:** a replica notices a change within
+one request after the file's stat changes, and within
+`--replica-check-seconds` in any case. On a network filesystem whose
+client caches file contents (for example NFS without close-to-open
+consistency), the bound is that cache's lifetime instead. A request
+already in flight on a replica during a switch may return a record at
+the old epoch — that record is still valid and will be refreshed at the
+next login. So the runbook rule stands: after `rotate`, wait until
+every replica's `/v1/health` shows the new epoch before the rekey pass,
+and after `retire` confirm every replica's health shows the new floor
+— do not rely on the check interval alone.
+
+A replica never moves backwards. If a reload fails (corrupt file,
+wrong master key, partial copy) or the file's epoch or floor is lower
+than the one it is serving — the restored-old-backup mistake — it
+keeps serving its last good snapshot and `/v1/health` stays `200` but
+reports `"state": "stale"` with a short `"error"` reason (a healthy
+replica reports `"state": "current"`; every process also reports its
+`"role"`). Alert on `stale`, and take a stale replica out of rotation:
+it keeps serving its last good snapshot, including accepting logins
+the primary may already have retired. Load balancers get a `200`
+either way and must decide what to do with a stale copy. One case is
+expected:
+`change-master-key` requires replicas to be restarted with the new
+key — stop the replicas, or restart them with the new key right after
+the change. A replica left on the old key cannot decrypt the new file,
+so it keeps serving the old snapshot and reports `stale` until it is
+restarted.
+
+A replica trusts any file that decrypts under the master key and whose
+epoch/floor are not lower than its own — including a same-epoch file
+carrying a different secret — so the shared volume and the master key
+remain the whole trust boundary.
+
+Login-attempt limits are per process (see above), so with *N* copies
+the effective limit is *N* times the configured one; use sticky
+routing by user id at the load balancer if that matters.
 
 ## Key-change log
 
@@ -546,6 +621,11 @@ implementation.
 - `serve --argon2 owasp|test` — Argon2id parameters for new/refreshed
   records (default `owasp`: m = 19 MiB, t = 2, p = 1). Changing this
   triggers a refresh (new salt + parameters) at next successful login.
+- `serve --replica` — run as a read-only replica sharing the primary's
+  state file: no state lock, rotate/retire refused with `409`, state
+  reloaded whenever the primary changes it (see "Running more than one
+  copy"). `--replica-check-seconds` (default 1.0, minimum 0.1) bounds
+  how long a change whose stat tuple does not move can go unnoticed.
 - Login attempt limits: `serve --login-failures N` /
   `ROTAPASS_LOGIN_FAILURES` (default 10; 0 disables),
   `--login-refill-seconds N` / `ROTAPASS_LOGIN_REFILL_SECONDS`

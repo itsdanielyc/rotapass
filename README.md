@@ -31,6 +31,7 @@ does not reveal the new one. Any language can call it over HTTP.
 - **API:** `register`, `verify`, `rotate`, `apply`, `rekey`, `retire`,
   `tokens`, `health`. There are separate app and admin bearer tokens, an
   encrypted state file, and size and concurrency limits.
+- **Replicas:** one primary plus any number of read-only replicas (`serve --replica`) can share one state file; replicas pick up rotations/retires automatically and refuse key changes with `409`.
 
 - **Login throttling:** failed logins are limited per user by default
   (10 failures, then `429` with `Retry-After`, refilling one token per

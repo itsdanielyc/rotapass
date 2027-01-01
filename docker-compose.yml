@@ -35,6 +35,18 @@ services:
     security_opt:
       - no-new-privileges:true
 
+# Read-only replicas (optional, commented out): replicas share the
+# primary's state volume, take no lock, refuse rotate/retire with 409,
+# and reload the state file when the primary changes it. Add two
+# replicas behind a load balancer for capacity/availability:
+#
+#   replica1:  # copy the keyholder settings above (build, environment,
+#              # secrets, volumes, cap_drop, security_opt), with:
+#     command: ["rotapass", "serve", "--state", "/data/state.bin", "--host", "0.0.0.0", "--port", "8000", "--replica"]
+#     ports:
+#       - "127.0.0.1:8001:8000"
+#   replica2:  # same again, on host port 8002
+
 volumes:
   keyholder-state:
 
