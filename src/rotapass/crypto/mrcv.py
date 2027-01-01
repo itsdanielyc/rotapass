@@ -13,9 +13,10 @@ Ring and parameters: ``R_q = Z_q[X]/(X^256+1)`` with ``q = 8380417``
 (the ML-DSA prime), module rank ``k = 5`` (dimension ``n = 1280``).
 Polynomials are NumPy int64 arrays with coefficients in ``[0, q)``.
 Batched products use a length-512 FFT (see ``_large_spec``): inputs are
-exactly representable float64 integers, convolution coefficients stay
-below ``2^38``, and callers verify the inverse transform lands within
-0.05 of an integer before rounding (observed deviations are <= 2.5e-4
+exactly representable float64 integers, single products stay below
+``2^38`` and accumulated sums (up to 15 terms in ``apply``) below
+``2^43``, and callers verify the inverse transform lands within
+0.05 of an integer before rounding (observed deviations are <= 1e-3
 even for all-``q-1`` operands), falling back to the direct
 ``np.convolve`` negacyclic product otherwise.  Expansions of a token's
 public alpha/beta polynomials are cached (at most 32 tokens, thread-safe;
@@ -273,7 +274,7 @@ def _inner_coeffs(
     """Exact (unreduced) inner-product coeffs for stacked alpha spectra
     (..., k, 257) against centred small secret polys (k, 256).  With
     ``check=False`` (only for |s| <= 2, where coefficients stay below
-    2^33 and observed FFT deviations are <= 2e-7) the deviation check
+    2^36 and observed FFT errors are <= 5e-6) the deviation check
     is skipped and 0.0 is returned."""
     spec = np.asarray(alpha_spec)
     flat = spec.reshape(-1, spec.shape[-2], 257)
@@ -610,6 +611,10 @@ def _derive_previous_centred(s_centred: np.ndarray, token: Any) -> np.ndarray:
     entry = _token_entry(bytes(token))
     if entry is None:
         raise ValueError("malformed token")
+    # The unchecked FFT below is exact only for |s| <= 2; enforce it
+    # rather than trust every caller.
+    if int(np.abs(s_centred).max(initial=0)) > 2:
+        raise ValueError("secret is not a CBD(2) secret")
     sigma, betas, _beta_spec = entry
     alpha_spec = _alpha_entry(sigma)
     coeffs, _dev = _inner_coeffs(alpha_spec[:, _L - 1], s_centred, check=False)
