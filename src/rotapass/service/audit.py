@@ -51,7 +51,6 @@ __all__ = [
     "now_iso",
     "plan_append",
     "read_events",
-    "read_events_from",
     "remac_events",
     "repair_torn_tail",
     "serialize_event",
@@ -395,14 +394,6 @@ def parse_events(data: bytes, start_seq: int = 1) -> list[dict[str, Any]]:
 def read_events(path: Path) -> list[dict[str, Any]]:
     """All events in the log at ``path`` ([] when missing)."""
     return parse_events(read_log_bytes(path))
-
-
-def read_events_from(path: Path, offset: int, start_seq: int) -> list[dict[str, Any]]:
-    """Events from byte ``offset`` to EOF, expected to start at ``start_seq``."""
-    data = read_log_bytes(path)
-    if offset and len(data) < offset:
-        raise AuditError("cannot read key-change log: file shorter than expected")
-    return parse_events(data[offset:], start_seq)
 
 
 def verify_chain(events: list[dict[str, Any]], master_key: bytes) -> None:

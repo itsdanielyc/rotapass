@@ -33,6 +33,7 @@ __all__ = [
     "encode_envelope",
     "decode_envelope",
     "record_creation_epoch",
+    "live_creation_epoch",
     "apply_tokens_to_envelope",
     "apply_tokens_to_envelopes",
 ]
@@ -143,6 +144,21 @@ def record_creation_epoch(record: bytes) -> int | None:
     return int.from_bytes(record[1:9], "big")
 
 
+def live_creation_epoch(env: Envelope, epoch: int, floor: int) -> int | None:
+    """Creation epoch of ``env`` if it is live at ``epoch``, else None.
+
+    Live means the record has a creation epoch ``c`` with ``c`` not
+    after the envelope epoch, not after ``epoch``, and not below the
+    retirement ``floor``, and the envelope epoch itself is not after
+    ``epoch``.  (An unparsable envelope never reaches here: callers
+    handle the ``decode_envelope`` failure or a missing envelope.)
+    """
+    creation = record_creation_epoch(env.record)
+    if creation is None or env.epoch > epoch or creation > env.epoch or creation > epoch or creation < floor:
+        return None
+    return creation
+
+
 # -- Public-token-only application (no secret key on this path) -----------
 
 
@@ -158,8 +174,7 @@ def apply_tokens_to_envelope(text: str, tokens: Sequence[bytes], target_epoch: i
         return text
     if env.epoch >= target_epoch:
         return text
-    c = record_creation_epoch(env.record)
-    if c is None or c > env.epoch:
+    if live_creation_epoch(env, target_epoch, 0) is None:
         return text
     record = env.record
     for epoch in range(env.epoch, target_epoch):
