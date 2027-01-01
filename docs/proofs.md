@@ -78,9 +78,11 @@ equivalent bit-trick digit extraction in `_decompose_all`
 ## 3. Backward secret derivation
 
 **Claim.** Rounding `(e + B*s)/B` half away from zero gives `s`
-with remainder `e`, whenever `B ≥ 8` and `|e| ≤ 2` (no bound on `s`
-is needed — stronger than the brief's `|s| ≤ 2`). Instantiated at
-`B = 65536 = 2^16`.
+with remainder `e`, whenever `B ≥ 8` and `|e| ≤ 2` (the rounding
+itself needs no bound on `s`). Instantiated at `B = 65536 = 2^16`.
+The Python additionally refuses a quotient or remainder outside
+`[-2, 2]` (`_quot_from_coeffs`), which is how it detects a token that
+does not match the secret; honest tokens always pass that check.
 
 **Lean.** [`lean/RotapassProofs/Backward.lean`](../lean/RotapassProofs/Backward.lean):
 `backward_round_general`, `backward_secret_65536`
@@ -160,8 +162,9 @@ condition `q > 2^(t+1)` is stronger than needed (`2^t < q`
 suffices, with oddness used in the error bound to exclude a
 compression tie), and “`|·| mod q`” must be read as circular
 distance — the plain absolute difference fails near the wrap
-(e.g. `x = q - 1` compresses to `0`, plain difference `q - 1`,
-circular distance `1`).
+(at the shipped `t = 7` and `t = 11`, where `q ≥ 2^(t+1)`,
+`x = q - 1` compresses to `0`: plain difference `q - 1`, circular
+distance `1`).
 
 **Not covered.** Bit packing (`_pack_bits`/`_unpack_bits`, padding
 bits), `int64` overflow in the shift/multiply forms, and the noise
