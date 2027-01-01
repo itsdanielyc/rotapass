@@ -374,9 +374,11 @@ move it aside — it is never adopted).
 state file *and* its matching older log together (same master key)
 yields a perfectly consistent chain and head — nothing on the host can
 tell the history was rolled back. Detecting it needs the latest
-`seq`/head recorded somewhere else: monitor `GET /v1/events` (or save
-`rotapass status` output off-host periodically) and alert if the
-observed head ever goes backwards.
+`seq`/head recorded somewhere else: monitor `GET /v1/events` and keep
+the latest `seq` and `mac` off-host, alerting if the `seq` ever goes
+backwards or an already-seen `seq` comes back with a different `mac`.
+(`rotapass status` prints only the event count, which catches a
+rollback to fewer events but not a same-length rewrite.)
 
 If appending fails after the state change persisted (e.g. a full disk),
 the operation still succeeds and the failure is logged by the service;
@@ -388,8 +390,11 @@ missing event(s), whose content is not reconstructed. A crash
 mid-append can also tear the final line; the next append repairs it
 first (truncating a fragment that is not a complete valid line back to
 the last newline, or terminating a complete line that is only missing
-its newline), then gap-fills as above. Until then, verification
-reports the torn line.
+its newline — "valid" here means well-formed; the mac is checked
+afterwards by verification, so a forged tail is still reported), then
+gap-fills as above. Until then, verification reports the torn line,
+and `change-master-key` refuses; run any mutating operation (e.g.
+`rotate`) first, or truncate the file to its last newline.
 
 `change-master-key` first verifies the existing chain under the old
 key (and its head against the state, allowing a cleanly truncated tail

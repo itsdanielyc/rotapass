@@ -568,3 +568,44 @@ def test_cli_log_without_verify_warns(tmp_path, monkeypatch, capsys):
     assert cli_main(["log", "--state", str(state)]) == 0
     out = capsys.readouterr().out
     assert "warning" in out and "does not verify" in out
+
+
+def _warm_service(tmp_path):
+    from rotapass.service.keystore import Keystore, generate_master_key
+
+    master = generate_master_key()
+    state = tmp_path / "state.bin"
+    ks = Keystore.create(state, master)
+    for _ in range(3):
+        ks.rotate()
+    events, verified = ks.events_after(0, 100)
+    assert verified and len(events) == 4
+    return ks, state
+
+
+def _tamper_line_same_size(log, line_no):
+    lines = log.read_bytes().split(b"\n")
+    before = lines[line_no - 1]
+    after = before.replace(b'"epoch":1', b'"epoch":9', 1)
+    assert after != before and len(after) == len(before)
+    lines[line_no - 1] = after
+    st = log.stat()
+    log.write_bytes(b"\n".join(lines))
+    os.utime(log, ns=(st.st_atime_ns, st.st_mtime_ns))
+
+
+def test_events_cache_detects_same_size_edit_with_restored_mtime(tmp_path):
+    ks, state = _warm_service(tmp_path)
+    _tamper_line_same_size(ks.log_path, 2)
+    _events, verified = ks.events_after(0, 100)
+    assert verified is False
+    _events, verified = ks.events_after(3, 100)
+    assert verified is False
+
+
+def test_events_cache_is_not_laundered_by_a_later_append(tmp_path):
+    ks, state = _warm_service(tmp_path)
+    _tamper_line_same_size(ks.log_path, 2)
+    ks.rotate()  # a legitimate append after the tamper
+    _events, verified = ks.events_after(0, 100)
+    assert verified is False

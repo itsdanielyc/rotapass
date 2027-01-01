@@ -403,18 +403,17 @@ def atomic_write(path: Path, data: bytes) -> None:
 
 @dataclass(frozen=True)
 class _LogHeadCache:
-    """A log head already mac-verified by this process: ``seq``/``mac`` of
-    the last verified line, its byte span, and the file's mtime then.
-    Trust is reused only while the file has not shrunk, the head line is
-    byte-identical, and (at the same size) the mtime is unchanged; the
-    lines after it are mac-verified on each use."""
+    """A log prefix already mac-verified by this process: ``seq``/``mac``
+    of its last line, its length ``offset`` in bytes, and the SHA-256 of
+    those bytes.  Trust is reused only while the file's first ``offset``
+    bytes still hash to ``prefix_hash`` (re-hashed on every use: cheap,
+    no JSON or HMAC work, and it catches any in-place edit whatever the
+    file's size or mtime); lines after the prefix are mac-verified."""
 
     seq: int
     mac: str
-    line_start: int
     offset: int
-    line_hash: str
-    mtime_ns: int
+    prefix_hash: str
 
 
 class Keystore:
@@ -664,53 +663,54 @@ class Keystore:
     def log_path(self) -> Path:
         return audit.log_path_for(self._path)
 
-    def _set_log_cache(self, seq: int, mac: str) -> None:
+    @staticmethod
+    def _hash_prefix(path: Path, length: int) -> str | None:
+        """SHA-256 of the first ``length`` bytes of ``path``, or None if the
+        file is shorter or unreadable."""
+        h = hashlib.sha256()
+        remaining = length
         try:
-            span = audit.last_line_span(self.log_path)
-            if span is None:
-                if seq == 0:
-                    empty_hash = hashlib.sha256(b"").hexdigest()
-                    self._log_cache = _LogHeadCache(0, audit.ZERO_MAC_HEX, 0, 0, empty_hash, 0)
-                    return
-                self._log_cache = None
-                return
-            line_start, size = span
-            with open(self.log_path, "rb") as f:
-                f.seek(line_start)
-                line = f.read(size - line_start)
-            mtime_ns = self.log_path.stat().st_mtime_ns
+            with open(path, "rb") as f:
+                while remaining > 0:
+                    chunk = f.read(min(remaining, 1 << 20))
+                    if not chunk:
+                        return None
+                    h.update(chunk)
+                    remaining -= len(chunk)
+        except FileNotFoundError:
+            return h.hexdigest() if length == 0 else None
+        except OSError:
+            return None
+        return h.hexdigest()
+
+    def _set_log_cache(self, seq: int, mac: str) -> None:
+        """Remember that lines 1..``seq`` verified.  The cached prefix ends
+        exactly after line ``seq`` (not at the current file size), so a line
+        appended by someone else after the verification is not covered."""
+        try:
+            data = self.log_path.read_bytes()
+        except FileNotFoundError:
+            data = b""
         except OSError:
             self._log_cache = None
             return
-        self._log_cache = _LogHeadCache(
-            seq, mac, line_start, size, hashlib.sha256(line).hexdigest(), mtime_ns
-        )
+        offset = 0
+        for _ in range(seq):
+            nl = data.find(b"\n", offset)
+            if nl < 0:
+                self._log_cache = None
+                return
+            offset = nl + 1
+        digest = hashlib.sha256(data[:offset]).hexdigest()
+        self._log_cache = _LogHeadCache(seq, mac, offset, digest)
 
     def _valid_log_cache(self) -> _LogHeadCache | None:
-        """The cached verified head, if the file still matches it: not
-        shrunk, head line byte-identical, and at the same size the mtime
-        unchanged (so a same-size rewrite of earlier lines re-verifies
-        from scratch on next use)."""
+        """The cached verified prefix, if the file's first ``offset`` bytes
+        are still exactly the ones that were verified."""
         cache = self._log_cache
         if cache is None:
             return None
-        try:
-            st = self.log_path.stat()
-        except FileNotFoundError:
-            return cache if cache.seq == 0 and cache.offset == 0 else None
-        except OSError:
-            return None
-        if st.st_size < cache.offset:
-            return None
-        if st.st_size == cache.offset and st.st_mtime_ns != cache.mtime_ns:
-            return None
-        try:
-            with open(self.log_path, "rb") as f:
-                f.seek(cache.line_start)
-                line = f.read(cache.offset - cache.line_start)
-        except OSError:
-            return None
-        if hashlib.sha256(line).hexdigest() != cache.line_hash:
+        if self._hash_prefix(self.log_path, cache.offset) != cache.prefix_hash:
             return None
         return cache
 
