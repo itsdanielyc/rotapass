@@ -24,13 +24,18 @@ Compare failure is uniform: `401 {"error": "unauthorized"}`.
 | `401` | Missing or wrong bearer token |
 | `403` | API token presented to `/v1/rotate` or `/v1/retire` |
 | `413` | Body too large (1 MiB; 8 MiB for `/v1/apply` and `/v1/rekey`) |
+| `429` | Too many failed logins for this user, or too many attempts from this `client`; retry after `Retry-After` seconds. Treat it like `503`: the login is neither accepted nor refused; show the user a wait message. |
 | `503` | Too many concurrent Argon2 computations, or a key rotation/retire landed mid-request; retry after `Retry-After` (1 s). Treat it like a timeout: the login is neither accepted nor refused. |
 | `500` | Internal failure (e.g. cannot persist a rotation) |
 
-Limits: `user` 1–256 UTF-8 bytes, `password` 1–1024 UTF-8 bytes.
+Limits: `user` 1–256 UTF-8 bytes, `password` 1–1024 UTF-8 bytes,
+`client` (optional, on `/v1/register` and `/v1/verify`) 1–64 UTF-8 bytes.
 **Use a stable, never-reused user id** (an immutable account id, not an
 email address that can change): the id is cryptographically bound into
-the record.
+the record. `client` is an opaque string your app chooses for the end
+user's origin — their IP address or a device id; rotapass's own TCP peer
+is your app server, so it cannot derive this itself. A `client` of the
+wrong type or length is a `400`; omit it for no per-client limit.
 
 ## Endpoints
 
@@ -48,7 +53,10 @@ records created below it are rejected.
 
 `200 {"record": "rpv2.…"}`
 Store `record` as the user's credential string. Treat it as opaque;
-length is about 2.7 KB (2,705 characters).
+length is about 2.7 KB (2,705 characters). An optional `"client"` field
+counts this attempt toward the per-client limit (see "Attempt limits"
+under `/v1/verify`); when that bucket is empty the response is `429`
+without running Argon2.
 
 ### `POST /v1/verify`
 
@@ -68,14 +76,48 @@ length is about 2.7 KB (2,705 characters).
 - `200 {"ok": false}` — wrong password, wrong user, unparsable or
   tampered record, another user's record, a record from a different
   key holder, or a record created below the retirement floor
-  (`min_creation_epoch`). The service always runs Argon2id — including
-  a dummy hash on cheap-envelope rejections — so Argon2 dominates the
-  timing, but envelope parameters and chain length remain visible in
-  timing by construction; bad records never produce a 5xx.
+  (`min_creation_epoch`). Attempts that reach verification always run
+  Argon2id — including a dummy hash on cheap-envelope rejections — so
+  Argon2 dominates the timing, but envelope parameters and chain length
+  remain visible in timing by construction; bad records never produce a
+  5xx. (Attempts refused with `429`, below, return before Argon2 by
+  design.)
+- `429 {"error": "too many attempts"}` with `Retry-After: <seconds>` —
+  the per-user failure bucket or the per-client attempt bucket is empty.
+  Argon2 is not run and the record is not touched. Treat it like `503`:
+  the login is neither accepted nor refused; show the user a wait
+  message.
 
 On success with a stale record the service brings it to the current
 epoch with the public tokens and returns a freshly created record;
 your app does not need to do any cryptography.
+
+**Attempt limits.** Each verify attempt reserves one token from the
+user's bucket up front (default capacity 10, refilling one token per
+60 s), so concurrent attempts cannot all pass against the same tokens:
+a `200 {"ok": false}` (including `record: null`) keeps the token spent,
+a successful verify refills the bucket to full minus the tokens held by
+attempts still in flight (their later failures still count), and a
+request that ends without an answer (e.g. `503`) refunds the reserved
+user and client tokens. If the
+request carries a `client`, each verify/register attempt also spends one
+token from that client's bucket (default capacity 100, refilling one per
+second). Defaults are configurable on `serve`
+(`--login-failures`/`ROTAPASS_LOGIN_FAILURES`,
+`--login-refill-seconds`/`ROTAPASS_LOGIN_REFILL_SECONDS`,
+`--client-attempts`/`ROTAPASS_CLIENT_ATTEMPTS`,
+`--client-refill-seconds`/`ROTAPASS_CLIENT_REFILL_SECONDS`; a capacity of
+0 disables that limit). One protection against lockout: when the user
+bucket is empty, an attempt is still allowed through if it carries a
+`client` whose bucket is not empty and that (user, client) pair is
+trusted — it has had a successful login before and no failure since —
+and no other attempt from that pair is already in flight (the bypass
+is single-flight; a success restores the trust, a failure removes it,
+a refund restores it), so a legitimate user can still log in from a
+previously used client
+even after an attacker exhausts the bucket, while a client that has
+never succeeded cannot bypass the limit. See [keyholder.md](keyholder.md)
+("Login attempt limits") for the trade-off.
 
 ### `POST /v1/rotate` (admin token)
 

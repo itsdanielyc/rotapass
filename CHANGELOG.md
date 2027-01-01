@@ -20,6 +20,10 @@ change the stored record format.
 - Python 3.10 or newer is supported (was 3.14 only).
 
 ### Added
+- Built-in login-attempt limits: per user (10 failed logins, one back per
+  minute), optional per client (`client` field), `429` with
+  `Retry-After`, and a lockout bypass only for clients the user has
+  logged in from before. In memory, per process. See docs/keyholder.md.
 - `/v1/apply` returns a `failed` list, like `/v1/rekey`.
 - Unknown paths and wrong methods return JSON errors.
 - Security level measured with the lattice estimator, rerun in CI

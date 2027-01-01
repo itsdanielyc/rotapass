@@ -20,7 +20,9 @@ calls the service to register and to log in.
 
 - Your app calls `POST /v1/register {user, password}` and stores the
   returned `record` string in its database.
-- At login it calls `POST /v1/verify {user, password, record}`. The
+- At login it calls `POST /v1/verify {user, password, record}` (plus an
+  optional `client` string identifying the end user's origin — see
+  "Login attempt limits"). The
   service runs Argon2id with the salt and parameters stored in the
   envelope, then checks the result against the ModuleRCV record. On
   success it may also return a replacement `record` (after a key
@@ -93,6 +95,95 @@ container that shares the volume and the master-key secret:
 `docker compose run --rm keyholder rotapass init --state /data/state.bin`
 — before first use. The service refuses to start against a missing
 state file rather than inventing one.
+
+## Login attempt limits
+
+Online password guessing through `/v1/verify` is throttled by default:
+
+- **Per user:** each verify attempt reserves one token from the user's
+  bucket up front — capacity 10 by default, refilling one token per
+  60 s — so concurrent attempts cannot all pass against the same
+  tokens. A failed verify (`200 {"ok": false}`, including unknown users
+  submitted with `record: null`) keeps the token spent; a successful
+  verify refills the bucket to full minus the tokens held by attempts
+  still in flight (those attempts settle normally afterwards, so their
+  failures are not forgiven by the success); a request that ends without
+  an answer (e.g. `503`) refunds the reserved token. When the bucket is
+  empty, verify answers `429 {"error": "too many attempts"}` with
+  `Retry-After` set to the seconds until the next token (rounded up),
+  without running Argon2 or touching the record.
+- **Per client (optional):** if your app passes a `client` string
+  (1–64 UTF-8 bytes; the end user's IP or a device id — rotapass's TCP
+  peer is your app server, so it cannot see the end user itself), each
+  verify and register attempt spends one token from that client's
+  bucket — capacity 100 by default, refilling one per second. An empty
+  client bucket gets the same `429`. A request that ends without an
+  answer refunds its client token too. No `client` field means no
+  per-client limit.
+
+**Lockout trade-off, plainly:** the per-user bucket alone would let an
+attacker who sprays guesses at one account lock the real user out. So
+when the user bucket is empty, an attempt is still let through to
+Argon2 if it carries a `client` whose own bucket is not empty *and*
+that (user, client) pair is trusted: it has had a successful login
+before, in this process's memory, and no failure since that success (a
+failure from a trusted pair removes its trust until its next success).
+The bypass is single-flight: using it marks the pair in flight, so a
+concurrent attempt from the same pair gets `429` instead of a second
+bypass (a success restores the trust, a failure removes it, a refund —
+no answer — restores it). A bypass spends the pair's trust, never a
+token from the user's bucket. An attacker therefore **cannot bypass the
+per-user limit** by inventing
+fresh client strings — a client that has never succeeded for the
+account gets `429` like any other attempt, so the limit means what it
+says. The exact bound on wrong guesses while the bucket is empty is one
+per trusted client, and each such guess removes that client's trust
+until the real user logs in from it again: so within one refill budget
+an attacker gets at most *F* wrong guesses plus one per client the user
+has logged in from (and only if the attacker can present those exact
+client strings, e.g. from behind the same NAT address). The user whose
+account is being attacked can still log in from a
+client they have logged in from before (and their success refills the
+bucket); from a new client they must wait for the bucket to refill
+(`429` — show a "wait and try again" message). Trust is remembered
+only in memory: it is lost on restart and when its bounded-LRU entry
+is evicted.
+
+Limits are **in memory, per process**: they reset on restart, and with
+several instances behind a load balancer the effective limit is
+multiplied by the number of instances (a shared backend can come
+later). Buckets are keyed by HMAC-SHA256 under a random per-process
+key (raw user ids and client strings are not kept) in bounded tables
+of 100,000 entries each per table (user, client, and (user, client)
+pairs). A bucket that is full has no entry at all — entries exist only
+while tokens are spent or attempts are in flight — so spraying
+attempts that end in a refund (e.g. `503`) creates no lasting entries.
+Past the bound, eviction scans the 16 oldest entries and evicts the
+least spent bucket (the most tokens left, after refill). Pairs evict
+untrusted before trusted among the 16 oldest pairs with no attempt in
+flight; a pair with an attempt in flight is never evicted, so the pair
+table can exceed 100,000 only by the number of pairs with an attempt in
+flight (the user and client tables never exceed their bound). The remaining bound, honestly: eviction is
+not impossible, just made expensive. To force out a victim bucket that
+has spent *k* tokens, an attacker must fill the table with entries at
+least as spent (no more tokens left than the victim's) — at the
+defaults, roughly 100,000 invented users each failing *k* verifies
+(about 1,000,000 Argon2 verifies to evict a fully spent bucket with
+*k* = 10, gaining one fresh bucket of 10 guesses), while the sprayed
+entries also refill toward full and become the preferred evictions.
+That is about 100,000 failed verifies per extra guess, rather than a
+cheap reset. Trusted pairs are cheaper to push out: at the defaults,
+about 100,000 *successful* logins for other (user, client) pairs evict a
+trusted pair, which only removes the real user's bypass (they then wait
+like a new client); it gives the attacker no extra guesses.
+
+Configure with `serve` flags or env vars (flag wins): `--login-failures`
+/ `ROTAPASS_LOGIN_FAILURES` (default 10; 0 disables the per-user limit),
+`--login-refill-seconds` / `ROTAPASS_LOGIN_REFILL_SECONDS` (default 60),
+`--client-attempts` / `ROTAPASS_CLIENT_ATTEMPTS` (default 100; 0
+disables), `--client-refill-seconds` / `ROTAPASS_CLIENT_REFILL_SECONDS`
+(default 1). Capacities must be non-negative integers and refill
+periods positive; invalid values refuse to start.
 
 ## Rotating keys
 
@@ -191,8 +282,9 @@ the key holder's secret (ModuleRCV derives each record deterministically
 from the secret, the user id and the Argon2id output). Someone with only
 your database can see opaque strings, salts and Argon2 parameters, but
 cannot test password guesses without the service — they would have to
-submit guesses through `/v1/verify`, which your app can rate-limit and
-monitor. Tampering with a stored record makes login fail rather than
+submit guesses through `/v1/verify`, which is rate-limited by the
+service itself (see "Login attempt limits") and which your app can
+also monitor. Tampering with a stored record makes login fail rather than
 succeed (exact-recomputation check).
 
 **Key rotation limits one direction of damage.** Public rotation tokens
@@ -219,8 +311,9 @@ and the old epochs retired (see "Rotating keys").
   service can register and test passwords online. The API token is a
   single shared secret for all users — there is no per-user authority,
   and leaking it means anyone who reaches the service can try guesses.
-  Protect it like a database credential, and rate-limit login attempts
-  in your app.
+  Protect it like a database credential. The service rate-limits login
+  attempts by default (see "Login attempt limits"); your app may still
+  add its own throttling and monitoring on top.
 - **Passwords in transit and at rest in your app:** the service receives
   plaintext passwords from your app over HTTP on your private network,
   and your app necessarily handles them at login/registration. TLS (or
@@ -235,11 +328,12 @@ and the old epochs retired (see "Rotating keys").
   test` preset exists for tests only — never use it in production) would
   weaken the offline margin if the secret ever leaked.
 - Availability, traffic analysis, and user enumeration by *your app's*
-  behaviour are out of scope. (The service always runs Argon2id on
-  verify, including on cheap-envelope rejections, so Argon2 dominates
-  the timing — but envelope parameters and verification chain length
-  are visible in timing by construction, so do not rely on timing
-  indistinguishability beyond that.)
+  behaviour are out of scope. (Attempts that reach verification always
+  run Argon2id, including on cheap-envelope rejections, so Argon2
+  dominates their timing — but envelope parameters and verification
+  chain length are visible in timing by construction, and attempts
+  refused with `429` return before Argon2 by design, so do not rely on
+  timing indistinguishability beyond that.)
 
 ### Lattice-estimator security level (measured)
 
@@ -283,6 +377,13 @@ implementation.
 - `serve --argon2 owasp|test` — Argon2id parameters for new/refreshed
   records (default `owasp`: m = 19 MiB, t = 2, p = 1). Changing this
   triggers a refresh (new salt + parameters) at next successful login.
+- Login attempt limits: `serve --login-failures N` /
+  `ROTAPASS_LOGIN_FAILURES` (default 10; 0 disables),
+  `--login-refill-seconds N` / `ROTAPASS_LOGIN_REFILL_SECONDS`
+  (default 60), `--client-attempts N` / `ROTAPASS_CLIENT_ATTEMPTS`
+  (default 100; 0 disables), `--client-refill-seconds N` /
+  `ROTAPASS_CLIENT_REFILL_SECONDS` (default 1). See "Login attempt
+  limits" above.
 - Request limits: user 1–256 UTF-8 bytes, password 1–1024 UTF-8 bytes,
   body ≤ 1 MiB (≤ 8 MiB for `/v1/apply` and `/v1/rekey`, ≤ 1000 records
   per call, each entry a string of at most 64 KiB),
