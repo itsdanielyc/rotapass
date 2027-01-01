@@ -4,9 +4,11 @@
     uv run python scripts/bench.py --runs 21
 
 Prints the median and range in milliseconds for each operation, and the
-record and token sizes. Every timed result is also checked for correctness
-(a correct password verifies, a wrong one does not), so a fast-but-wrong
-change shows up as FAIL rather than as a speed-up. Argon2id is not included:
+record and token sizes. Verify and rekey answers are checked (a correct
+password verifies, a wrong one does not), so a fast-but-broken change shows
+up as FAIL rather than as a speed-up. This cannot catch a change that is
+wrong but self-consistent; byte-exactness is what
+tests/crypto/test_known_answers.py checks, so run the tests too. Argon2id is not included:
 it costs the same whatever the scheme does (about 20 ms at OWASP minimum).
 """
 
@@ -49,6 +51,8 @@ def main() -> int:
     parser.add_argument("--runs", type=int, default=7)
     parser.add_argument("--max-age", type=int, default=20, help="largest epochs-since-creation to time")
     args = parser.parse_args()
+    if args.runs < 1 or args.max_age < 1:
+        parser.error("--runs and --max-age must be at least 1")
     runs = args.runs
     all_ok = True
 

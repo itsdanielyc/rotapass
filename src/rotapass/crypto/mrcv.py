@@ -613,7 +613,7 @@ def _derive_previous_centred(s_centred: np.ndarray, token: Any) -> np.ndarray:
         raise ValueError("malformed token")
     # The unchecked FFT below is exact only for |s| <= 2; enforce it
     # rather than trust every caller.
-    if int(np.abs(s_centred).max(initial=0)) > 2:
+    if bool(np.any((s_centred > 2) | (s_centred < -2))):
         raise ValueError("secret is not a CBD(2) secret")
     sigma, betas, _beta_spec = entry
     alpha_spec = _alpha_entry(sigma)
