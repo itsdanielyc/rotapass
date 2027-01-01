@@ -7,6 +7,10 @@ change the stored record format.
 ## Unreleased
 
 ### Changed
+- Docs: apps must save a refreshed record with a compare-and-swap
+  (`UPDATE ... WHERE id = ? AND record = <record sent>`), and the rekey
+  pass must retry a write that a login got to first. An unconditional
+  save delayed past rotate → rekey → retire could lock a user out.
 - **Record format v2** (`rpv2.`): stored records are compressed from 6,204
   to 2,705 characters (4,617 to 1,993 record bytes — a 1,993-byte record
   inside a 2,025-byte envelope, 2,705 characters as stored). `rpv1.`

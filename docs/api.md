@@ -292,7 +292,20 @@ curl -s -X POST $BASE/v1/apply \
 
 The app-side contract in every language: store one record string per
 user; on register save the returned record; on login, if verify returns
-a `record`, save it in place of the old one before responding.
+a `record`, save it in place of the old one before responding — **but
+only if the stored record is still the one you sent** (a
+compare-and-swap):
+
+```sql
+UPDATE users SET record = :new_record
+ WHERE id = :user_id AND record = :record_sent_to_verify
+```
+
+If zero rows changed, something else (usually a rekey pass) already
+replaced the record; keep that one and discard the refreshed one. An
+unconditional `UPDATE` can overwrite a newer rekeyed record with an
+older refreshed one if the save is delayed past a rotate → rekey →
+retire, locking that user out.
 
 ### Node.js (fetch)
 
@@ -333,7 +346,10 @@ async function login(userId, password, stored) {
     record: stored ?? null,
   });
   if (!result.ok) { /* reject login */ }
-  if (result.record) { /* UPDATE users SET record = result.record WHERE id = userId */ }
+  if (result.record) {
+    /* UPDATE users SET record = result.record
+         WHERE id = userId AND record = stored   -- compare-and-swap, see above */
+  }
   return result;
 }
 ```
@@ -370,7 +386,10 @@ $result = kh_post('/v1/verify', [
     'record' => $recordFromDb,
 ]);
 if (!($result['ok'] ?? false)) { /* reject login */ }
-if (isset($result['record'])) { /* UPDATE users SET record = … */ }
+if (isset($result['record'])) {
+    /* UPDATE users SET record = ? WHERE id = ? AND record = ?  -- compare-and-swap:
+       new record, user id, the record you sent to verify */
+}
 ```
 
 ### Go (net/http)
@@ -416,5 +435,8 @@ func verify(userID, password string, stored *string) (verifyResponse, error) {
 	return out, nil
 }
 
-// Login flow: if out.OK and out.Record != "" { /* save out.Record */ }
+// Login flow: if out.OK and out.Record != "" {
+//   UPDATE users SET record = out.Record WHERE id = userID AND record = *stored
+//   (compare-and-swap: keep a record a rekey pass wrote meanwhile)
+// }
 ```
