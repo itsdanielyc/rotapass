@@ -223,11 +223,13 @@ backslashes or spaces must be double-quoted inside the variable — e.g.
 One Windows-only restriction: batch files (`.bat`/`.cmd`) are launched
 through `cmd.exe` even though no shell is requested, and `cmd.exe` parses
 both the program path and the arguments. So for `.bat`/`.cmd` programs:
-the resolved path may contain only letters and digits (any script), ASCII
+the resolved path may contain only letters, digits and combining marks
+(any script), ASCII
 spaces and `\ / : . _ - ~ @ # $ + ' [ ] { }`, plus `( ) , ; =` when the
 path also contains a space (it is then quoted, as in
 `C:\Program Files (x86)\...`); and an argument containing any of
-`& | < > ^ % " !`, a newline or a non-ASCII space is refused. Commas,
+`& | < > ^ % " !`, or any control, format or separator character other
+than the ASCII space and tab, is refused. Commas,
 semicolons and `=` in arguments are passed through, but `cmd.exe` treats
 them as separators, so a batch file that reads `%1`, `%2` rather than
 forwarding `%*` may see them split. Use the `.exe` when one is available;

@@ -684,3 +684,26 @@ def test_master_key_command_windows_non_ascii_letters_in_batch_path_load(tmp_pat
     (tool_dir / "rpkeyfetch.cmd").write_bytes(b"@echo off\r\n@echo " + base64.b64encode(master) + b"\r\n")
     monkeypatch.setenv("PATH", str(tool_dir) + os.pathsep + os.environ.get("PATH", ""))
     assert load_master_key_from_env({"ROTAPASS_MASTER_KEY_COMMAND": "rpkeyfetch"}) == master
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows .cmd shim resolution")
+@pytest.mark.parametrize("char", ["\u180e", "\u200b", "\u2060", "\x0b"])
+def test_master_key_command_windows_format_and_control_chars_in_batch_argument_refused(
+    tmp_path, monkeypatch, char
+):
+    master = generate_master_key()
+    shim_dir = _write_cmd_shim(tmp_path, base64.b64encode(master).decode())
+    monkeypatch.setenv("PATH", str(shim_dir) + os.pathsep + os.environ.get("PATH", ""))
+    with pytest.raises(KeystoreError, match="batch-file arguments may not contain cmd metacharacters"):
+        load_master_key_from_env({"ROTAPASS_MASTER_KEY_COMMAND": f"rpkeyfetch x{char}pwn"})
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows .cmd shim resolution")
+@pytest.mark.parametrize("name", ["Jose\u0301", "\u0939\u093f\u0928\u094d\u0926\u0940"])
+def test_master_key_command_windows_combining_marks_in_batch_path_load(tmp_path, monkeypatch, name):
+    tool_dir = tmp_path / name
+    tool_dir.mkdir()
+    master = generate_master_key()
+    (tool_dir / "rpkeyfetch.cmd").write_bytes(b"@echo off\r\n@echo " + base64.b64encode(master) + b"\r\n")
+    monkeypatch.setenv("PATH", str(tool_dir) + os.pathsep + os.environ.get("PATH", ""))
+    assert load_master_key_from_env({"ROTAPASS_MASTER_KEY_COMMAND": "rpkeyfetch"}) == master

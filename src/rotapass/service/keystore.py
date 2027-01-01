@@ -33,6 +33,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -75,13 +76,19 @@ _BATCH_PATH_PUNCT_QUOTED = "(),;="
 
 def _batch_path_ok(path: str) -> bool:
     allowed = _BATCH_PATH_PUNCT + (_BATCH_PATH_PUNCT_QUOTED if " " in path else "")
-    return all(c.isalnum() or c == " " or c in allowed for c in path)
+    # Letters, digits and combining marks of any script (so decomposed and
+    # Indic names work), ASCII space, and the allowed punctuation.
+    return all(c.isalnum() or unicodedata.category(c)[0] == "M" or c == " " or c in allowed for c in path)
 
 
 def _batch_arg_ok(arg: str) -> bool:
-    # Metacharacters would be interpreted; Unicode whitespace is refused so
-    # cmd.exe cannot split on something list2cmdline does not quote.
-    return not any(c in _BATCH_METACHARS or (c.isspace() and c not in " \t") for c in arg)
+    # Metacharacters would be interpreted; separators, control and format
+    # characters other than ASCII space and tab are refused so cmd.exe
+    # cannot split on something list2cmdline does not quote (U+180E, for
+    # one, is a format character that cmd.exe still treats as a space).
+    return not any(
+        c in _BATCH_METACHARS or (unicodedata.category(c)[0] in "ZC" and c not in " \t") for c in arg
+    )
 
 
 class KeystoreError(Exception):
