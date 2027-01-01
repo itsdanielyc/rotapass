@@ -136,7 +136,13 @@ refill landing meanwhile. An attacker therefore **cannot bypass the
 per-user limit** by inventing
 fresh client strings — a client that has never succeeded for the
 account gets `429` like any other attempt, so the limit means what it
-says. The user whose account is being attacked can still log in from a
+says. The exact bound on wrong guesses while the bucket is empty is one
+per trusted client, and each such guess removes that client's trust
+until the real user logs in from it again: so within one refill budget
+an attacker gets at most *F* wrong guesses plus one per client the user
+has logged in from (and only if the attacker can present those exact
+client strings, e.g. from behind the same NAT address). The user whose
+account is being attacked can still log in from a
 client they have logged in from before (and their success refills the
 bucket); from a new client they must wait for the bucket to refill
 (`429` — show a "wait and try again" message). Trust is remembered
@@ -163,7 +169,10 @@ defaults, roughly 100,000 invented users each failing *k* verifies
 *k* = 10, gaining one fresh bucket of 10 guesses), while the sprayed
 entries also refill toward full and become the preferred evictions.
 That is about 100,000 failed verifies per extra guess, rather than a
-cheap reset.
+cheap reset. Trusted pairs are cheaper to push out: at the defaults,
+about 100,000 *successful* logins for other (user, client) pairs evict a
+trusted pair, which only removes the real user's bypass (they then wait
+like a new client); it gives the attacker no extra guesses.
 
 Configure with `serve` flags or env vars (flag wins): `--login-failures`
 / `ROTAPASS_LOGIN_FAILURES` (default 10; 0 disables the per-user limit),

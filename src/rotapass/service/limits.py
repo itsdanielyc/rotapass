@@ -50,6 +50,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import itertools
 import math
 import os
 import threading
@@ -211,7 +212,7 @@ class LoginLimiter:
         while len(table) > self.max_entries:
             victim_key: bytes | None = None
             victim_tokens = 0.0
-            for key, bucket in list(table.items())[:_EVICT_SCAN]:
+            for key, bucket in itertools.islice(table.items(), _EVICT_SCAN):
                 self._refill(bucket, capacity, period, now)
                 if victim_key is None or bucket.tokens > victim_tokens:
                     victim_key = key
@@ -241,7 +242,7 @@ class LoginLimiter:
         while len(self._pairs) > self.max_entries:
             victim_key: bytes | None = None
             victim_score: tuple[bool, bool] | None = None
-            for key, pair in list(self._pairs.items())[:_EVICT_SCAN]:
+            for key, pair in itertools.islice(self._pairs.items(), _EVICT_SCAN):
                 score = (pair.trusted, pair.inflight > 0)
                 if victim_score is None or score < victim_score:
                     victim_key = key
@@ -365,7 +366,8 @@ class LoginLimiter:
             # and bypass): those settle normally afterwards and are not
             # forgiven.  The generation bump marks every bypass still in
             # flight as charged by this refill.
-            bucket.tokens = float(self.login_failures - bucket.inflight - bucket.bypass_inflight)
+            # Never below zero: more attempts can be in flight than F.
+            bucket.tokens = float(max(0, self.login_failures - bucket.inflight - bucket.bypass_inflight))
             bucket.updated = now
             bucket.refill_gen += 1
         elif refund:

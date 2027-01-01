@@ -891,3 +891,67 @@ def test_cli_serve_rejects_bad_limit_flags(tmp_path, monkeypatch, extra):
     with pytest.raises(SystemExit) as excinfo:
         cli_main(["serve", "--state", str(state), *extra])
     assert excinfo.value.code != 0
+
+
+def _bare_limiter(failures, **kw):
+    from rotapass.service.limits import LoginLimiter
+
+    return LoginLimiter(
+        login_failures=failures,
+        login_refill_seconds=60,
+        client_attempts=0,
+        client_refill_seconds=1,
+        clock=kw.pop("clock", FakeClock()),
+        **kw,
+    )
+
+
+def test_success_refill_never_goes_negative():
+    # More attempts in flight than F when a success settles: the bucket must
+    # clamp at zero, so the next wait is one refill period, not two.
+    limiter = _bare_limiter(2)
+    for client in (b"mine1", b"mine2"):
+        limiter.record_success(_begin(limiter, b"alice", client))  # trust two pairs
+    winner = _begin(limiter, b"alice", b"attacker")
+    other = _begin(limiter, b"alice", b"attacker")  # bucket empty
+    b1 = _begin(limiter, b"alice", b"mine1")  # bypass
+    b2 = _begin(limiter, b"alice", b"mine2")  # bypass
+    limiter.record_success(winner)
+    for attempt in (other, b1, b2):
+        limiter.record_failure(attempt)
+    assert limiter.begin_verify(b"alice", b"attacker") == 60
+
+
+def test_refunded_bypass_can_bypass_again_and_mints_no_token():
+    limiter = _bare_limiter(1)
+    limiter.record_success(_begin(limiter, b"alice", b"mine"))
+    _fail(limiter, b"alice", b"attacker")  # bucket empty
+    bypass = _begin(limiter, b"alice", b"mine")
+    bypass.refund()  # no answer: trust restored, no user token created
+    assert limiter.begin_verify(b"alice", b"attacker") == 60
+    again = _begin(limiter, b"alice", b"mine")  # the pair may bypass again
+    limiter.record_failure(again)
+    assert limiter.begin_verify(b"alice", b"mine") == 60
+
+
+def test_eviction_scans_only_a_few_entries():
+    from collections import OrderedDict
+
+    class CountingDict(OrderedDict):
+        yielded = 0
+
+        def items(self):
+            for item in super().items():
+                CountingDict.yielded += 1
+                yield item
+
+    limiter = _bare_limiter(10, max_entries=1000)
+    users = CountingDict()
+    limiter._users = users
+    for i in range(1000):
+        _fail(limiter, f"u{i}".encode())
+    CountingDict.yielded = 0
+    for i in range(50):
+        _fail(limiter, f"new{i}".encode())
+    assert len(limiter._users) <= 1000
+    assert CountingDict.yielded <= 50 * 16
