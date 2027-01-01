@@ -1030,3 +1030,17 @@ def test_success_refill_clamps_at_zero_when_attempts_span_refills():
     for attempt in [first[1], *second]:
         limiter.record_failure(attempt)
     assert limiter.begin_verify(b"alice", None) == 60
+
+
+def test_pair_table_exceeds_bound_only_by_pairs_in_flight():
+    limiter = _bare_limiter(2, max_entries=16)
+    held = []
+    for i in range(16):  # the 16 oldest pairs all have an attempt in flight
+        user = f"held{i}".encode()
+        limiter.record_success(_begin(limiter, user, b"c"))
+        held.append(_begin(limiter, user, b"c"))
+    for n in range(500):
+        limiter.record_success(_begin(limiter, f"new{n}".encode(), b"c"))
+    assert len(limiter._pairs) <= 16 + len(held)
+    for attempt in held:
+        attempt.refund()

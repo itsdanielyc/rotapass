@@ -159,8 +159,11 @@ pairs). A bucket that is full has no entry at all — entries exist only
 while tokens are spent or attempts are in flight — so spraying
 attempts that end in a refund (e.g. `503`) creates no lasting entries.
 Past the bound, eviction scans the 16 oldest entries and evicts the
-least spent bucket (the most tokens left, after refill); pairs evict
-untrusted before trusted. The remaining bound, honestly: eviction is
+least spent bucket (the most tokens left, after refill). Pairs evict
+untrusted before trusted among the 16 oldest pairs with no attempt in
+flight; a pair with an attempt in flight is never evicted, so the pair
+table can exceed 100,000 only by the number of pairs with an attempt in
+flight (the user and client tables never exceed their bound). The remaining bound, honestly: eviction is
 not impossible, just made expensive. To force out a victim bucket that
 has spent *k* tokens, an attacker must fill the table with entries at
 least as spent (no more tokens left than the victim's) — at the

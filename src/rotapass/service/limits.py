@@ -38,7 +38,10 @@ reservations are in flight, so spraying begins that end in a refund
 creates no lasting entries.  When a table is over its bound, eviction
 scans the 16 oldest entries and evicts the least valuable one: for
 buckets the one with the most tokens (after refill), for pairs an
-untrusted one before a trusted one (oldest wins ties).  A nearly empty
+untrusted one before a trusted one among the 16 oldest with nothing in
+flight (oldest wins ties).  A pair with an attempt in flight is never
+evicted, so the pair table exceeds its bound only by the number of
+pairs in flight.  A nearly empty
 victim bucket is therefore not evicted ahead of sprayed entries that
 have spent only one token each.  With several service instances behind
 a load balancer the effective limit is multiplied by the number of
@@ -231,21 +234,26 @@ class LoginLimiter:
         self._evict_pairs()
 
     def _evict_pairs(self) -> None:
-        # Among the 16 oldest entries, evict the least valuable pair with
-        # nothing in flight: untrusted before trusted, ties to the oldest.
-        # A pair with an attempt in flight is never evicted (its slot must
-        # stay visible so the bypass stays single-flight); if all 16 are in
-        # flight the table may briefly exceed its bound, by at most the
-        # number of concurrent attempts.
+        # Evict the least valuable pair with nothing in flight among the
+        # 16 oldest such pairs: untrusted before trusted, ties to the
+        # oldest.  A pair with an attempt in flight is never evicted (its
+        # slot must stay visible so the bypass stays single-flight); the
+        # scan skips over those, so it costs at most 16 plus the number of
+        # pairs in flight, and the table exceeds its bound only when every
+        # entry is in flight, i.e. by at most the number of pairs in flight.
         while len(self._pairs) > self.max_entries:
             victim_key: bytes | None = None
             victim_trusted = True
-            for key, pair in itertools.islice(self._pairs.items(), _EVICT_SCAN):
+            seen = 0
+            for key, pair in self._pairs.items():
                 if pair.inflight > 0:
                     continue
                 if victim_key is None or (victim_trusted and not pair.trusted):
                     victim_key = key
                     victim_trusted = pair.trusted
+                seen += 1
+                if seen >= _EVICT_SCAN or not victim_trusted:
+                    break
             if victim_key is None:
                 return
             del self._pairs[victim_key]
